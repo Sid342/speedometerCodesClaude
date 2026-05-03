@@ -94,7 +94,14 @@ Fixed-point EMA accumulator (`emaSpeedRaw`) avoids floating point:
 accumulator = (alpha_fp * new_sample + (256 - alpha_fp) * accumulator) >> 8
 ```
 
-Speed formula: `km/h = (scaledVoltage − 30) × 0.148` for values 30–300. Above 300 → `maxSpeed` (30 km/h). Below 30 → 0 (deadband).
+Speed formula: Maps ADC range directly to 0..maxSpeed km/h.
+- `scaledVoltage = raw × 14586 / 100000` (integer equivalent of `raw × 0.0006103 × 239`)
+- At raw=1023 (max 10-bit): scaledVoltage ≈ 149
+- `scaledVoltage ≥ 149` → `maxSpeed` (30 km/h)
+- `14 < scaledVoltage < 149` → `(scaledVoltage − 14) × 30 / 135` (linear, 0..30 km/h)
+- `scaledVoltage ≤ 14` → 0 (deadband)
+
+The original constants (`speedMultiplier=239`, `maxSpeedMultiplier=0.148`) were calibrated for a voltage range exceeding 10-bit ADC. At max ADC input (1023) the old formula produced scaledVoltage≈149, well below the `≥300` threshold, so `maxSpeed` was unreachable and speed was capped at ~17.6 km/h. The new formula removes those constants and maps the actual ADC range to 0..maxSpeed directly.
 
 ### Distance Algorithm
 
@@ -118,7 +125,9 @@ Battery voltage read from ADC ch9, scaled by `batteryMultiplier × adc_multiplie
 
 ### Battery Multiplier Auto-Calibration
 
-On first boot (EEPROM address 6 = 0xFF), the firmware reads the battery ADC and computes a scaling factor to hit a 50.2V reference. Stored as `batteryMultiplier − 300` in EEPROM (clamped to range 300–555 before storage). On subsequent boots, the stored value is loaded and 300 is added back.
+On first boot (EEPROM address 6 = 0xFF), the firmware reads the battery ADC and computes a scaling factor to hit a 50.2V reference. Stored as `batteryMultiplier − 300` in EEPROM (clamped to range 300–554 before storage). On subsequent boots, the stored value is loaded and 300 is added back.
+
+The upper clamp is 554 (not 555) because `555 − 300 = 255 = 0xFF`, which is the "uncalibrated" sentinel — storing it would cause the device to recalibrate on every boot.
 
 To force recalibration: write 0xFF to EEPROM address 6.
 
@@ -149,7 +158,6 @@ All customer-adjustable parameters are at the **top of the file** in the `CUSTOM
 
 | Function | Purpose | Called by |
 |----------|---------|-----------|
-| `calculate_abs(value)` | Integer absolute value | (utility) |
 | `roundBatteryValue(batteryValue)` | Round scaled battery reading to nearest integer | `bitsCalculation4`, `bitsCalculation5` |
 | `writeBytes(bitFinal)` | Clock 16 bits into shift register (LSB first) | `bitsCalculation1–6` |
 | `latchBytes()` | Pulse RA3 to commit shift register outputs | `Timer1_Isr` |
@@ -224,6 +232,9 @@ All customer-adjustable parameters are at the **top of the file** in the `CUSTOM
 | `displayBatteryValue` | Declared, never written in active code |
 | `delayCounter` | Declared static, never used |
 | `distanceVoltageTimer`, `displayVoltageCount`, `displayDistanceCount` | Used only in `setDisplayAndTimer`/`resetDisplayCounters` which are never called |
+| `isFirst` | Declared and initialised to 1, never read or written again — removed |
+| `calculate_abs()` | Function defined but never called — removed |
+| `#define speedMultiplier 239` | Superseded by new speed formula using literal `14586UL/100000UL` — removed |
 | `setDisplayAndTimer()`, `resetDisplayCounters()` | Never called from any active code path |
 | `# define Data_EEP` | Empty define, never referenced |
 | `# define distanceMultiplier` | Float constant, replaced by `DIST_K_NUM`/`DIST_K_DEN` |
@@ -261,11 +272,12 @@ All customer-adjustable parameters are at the **top of the file** in the `CUSTOM
 | Item | Notes |
 |------|-------|
 | `DIST_K = 24/10` approximation | Approximates 2.4047 — accumulates ~0.2% error per km. Use `DISTANCE_CAL_NUM/DEN` to compensate. |
-| Float in boot calibration | `batteryMultiplierCalculation` uses one float divide — acceptable since it runs once at boot only. |
 | Boot display lag | Battery level defaults to 4 bars for the first ~3.8s (6 warm-up samples × 640ms). Intentional stability tradeoff. |
 | Standstill detection | Uses EEPROM-persisted `isSecond` counter loaded at boot, not live speed. Future improvement: derive from `currentSpeed == 0`. |
 | Trip display encoding | `distanceBatteryDisplay = (currentBattery/10)*1000 + trip_distance` mixes voltage and distance in one integer — relies on display field layout being understood by the reader. |
 | Indicator blink period | 150 × 32ms = 4.8s half-period (9.6s full cycle) — may be slower than legal minimum in some markets. Adjust by changing the `== 150` compare in the ISR. |
+| Speed formula constants | `speedMultiplier` (239) and `maxSpeedMultiplier` (0.148) defines removed — they assumed a speed-voltage range exceeding 10-bit ADC. The formula now maps the full 10-bit ADC range (0–1023) directly to 0..maxSpeed km/h. |
+| batteryMultiplierCalculation | Float arithmetic replaced with 64-bit integer (`unsigned long long`). This runs once at boot only; 64-bit cost is acceptable. |
 
 ---
 

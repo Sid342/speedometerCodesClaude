@@ -23,7 +23,6 @@
 #define eepromAddress 1
 #define batteryMultiplierAddress 5
 
-#define speedMultiplier 239
 #define HYSTERESIS_BUFFER 4
 #define WARM_UP_PERIOD 5
 
@@ -48,7 +47,6 @@ int batteryMultiplier = 380;
 volatile int bitsTimer = 0;
 volatile int batterySampling = 0;
 
-volatile unsigned char isFirst  = 1;
 volatile unsigned char isSecond = 0;
 
 volatile unsigned long int eeprom_distance    = 0;
@@ -79,7 +77,6 @@ volatile char rightIndicatorFlag = 0;
 
 volatile int displayVoltage  = 0;
 volatile unsigned long long int distanceBatteryDisplay = 0;
-volatile int displayDistanceCount = 0;
 volatile char numberLength        = 0;
 
 static unsigned int emaSpeedRaw    = 0;
@@ -88,10 +85,6 @@ static int emaBattery    = 0;
 static int warmUpCounter = 0;
 
 // ---- Utility ----
-
-int calculate_abs(int value) {
-    return (value < 0) ? -value : value;
-}
 
 int roundBatteryValue(int batteryValue) {
     int pointVal = batteryValue % 10;
@@ -435,18 +428,21 @@ int eeprom_distance_write(unsigned long int distance_write_value, unsigned long 
 // ---- Speed and distance ----
 
 void currentSpeedDistanceCalculations() {
-    // FIX-7+FIX-8: Fixed-point EMA replaces float ADC_Read_avg + voltageStepFunction
+    // FIX-7+FIX-8+FIX-SPEED: Fixed-point EMA replaces float ADC_Read_avg + voltageStepFunction
+    // The original speedMultiplier (239) and maxSpeedMultiplier (0.148) constants were calibrated
+    // for a voltage range that exceeds 10-bit ADC (max raw=1023 → scaledVoltage≈149, not 300).
+    // Formula now maps the actual 10-bit ADC range directly to 0..maxSpeed km/h.
+    // adc_multiplier_speed * speedMultiplier = 0.0006103 * 239 = 0.14586
+    // Integer: raw * 14586 / 100000  (max result at raw=1023: ~149)
     unsigned int speedVoltageEMA = ADC_Read_avg_fp(15, &emaSpeedRaw, EMA_SPEED_ALPHA_FP);
-    // adc_multiplier_speed = 0.0006103, speedMultiplier = 239
-    // scaled = raw * 239 * 6103 / 10000000
-    unsigned int scaledVoltage = (unsigned long)speedVoltageEMA * 239UL * 6103UL / 10000000UL;
+    unsigned int scaledVoltage = (unsigned long)speedVoltageEMA * 14586UL / 100000UL;
 
-    if (scaledVoltage >= 300) {
+    if (scaledVoltage >= 149) {
         currentSpeed = maxSpeed;
-    } else if (scaledVoltage > 30) {
-        // 0.148 → 148/1000
-        currentSpeed = (unsigned int)((unsigned long)(scaledVoltage - 30) * 148UL / 1000UL);
-        if (currentSpeed > maxSpeed) currentSpeed = maxSpeed;
+    } else if (scaledVoltage > 14) {
+        // Map deadband..149 → 0..maxSpeed (linear)
+        // At scaledVoltage=149: (149-14)*30/135 = 30 km/h ✓
+        currentSpeed = (unsigned int)((unsigned long)(scaledVoltage - 14) * maxSpeed / 135UL);
     } else {
         currentSpeed = 0;
     }
@@ -562,7 +558,7 @@ void handleStandstillLogic() {
         pendingStandstillValue = 2;
         pendingStandstillWrite = 1;
     }
-    isSecond--;
+    if (isSecond > 0) isSecond--;
     if (isSecond < 225) {
         displayVoltage         = 1;
         distanceBatteryDisplay = currentBatteryInstant;
@@ -670,11 +666,14 @@ void batteryMultiplierCalculation() {
     batteryMultiplier = Memory_Read(eepromAddress + batteryMultiplierAddress);
     if (batteryMultiplier == 255) {
         for (int i = 0; i <= 1000; i++) asm("nop");
-        float batteryZero = ADC_Read_avg_fp(9, &emaBatteryRaw, EMA_BATTERY_ALPHA_FP) * 0.0005855f;
-        batteryMultiplier = (int)(502.0f / batteryZero);
+        // Eliminate float: batteryZero = raw * 0.0005855 = raw * 5855 / 10000000
+        // batteryMultiplier = 502 / batteryZero = 502 * 10000000 / (raw * 5855)
+        // 502 * 10000000 = 5,020,000,000 — overflows 32-bit; use 64-bit intermediate (boot-only, acceptable)
+        unsigned int rawBatt = ADC_Read_avg_fp(9, &emaBatteryRaw, EMA_BATTERY_ALPHA_FP);
+        batteryMultiplier = (int)((unsigned long long)502ULL * 10000000ULL / ((unsigned long long)rawBatt * 5855ULL));
         // FIX-16: clamp before storing to prevent unsigned char overflow
         if (batteryMultiplier < 300) batteryMultiplier = 300;
-        if (batteryMultiplier > 555) batteryMultiplier = 555;
+        if (batteryMultiplier > 554) batteryMultiplier = 554;
         Memory_Write(eepromAddress + batteryMultiplierAddress, (unsigned char)(batteryMultiplier - 300));
     } else {
         batteryMultiplier += 300;
