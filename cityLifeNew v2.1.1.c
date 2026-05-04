@@ -23,7 +23,6 @@
 #define batterySamplingUp       100     /* samples before raising battery level   */
 #define distanceMultiplier_NUM  15      /* numerator:   0.15 * 100                */
 #define distanceMultiplier_DEN  100     /* denominator                            */
-#define speedMultiplier         350     /* ratio of resistances                   */
 #define maxSpeed                40      /* km/hr                                  */
 #define HYSTERESIS_BUFFER       1       /* ADC counts of hysteresis               */
 #define WARM_UP_PERIOD          5       /* samples to discard on boot             */
@@ -71,8 +70,6 @@ volatile unsigned long int distance_kilometers = 0;
 volatile long int          distance_meters    = 0;
 
 /* Battery Variables */
-int currentBattery          = 0;
-int currentBatteryThreshold = 0;
 volatile int currentBatteryInstant   = 0;
 volatile int emaBattery              = 0;
 
@@ -81,12 +78,9 @@ volatile unsigned char batteryLevel = 4;
 
 /* Speed Variables */
 int initialSpeed      = 0;
-int initialSpeedVoltage = 0;
 volatile int currentSpeed = 0;
 
 /* Speed Display Variables */
-char timerCountSpeed    = 0;
-int  currentSpeedDisplay = 0;
 int  tempCurrentSpeed    = 0;
 
 /* Timer Delay Variables */
@@ -104,8 +98,6 @@ int  distanceVoltageTimer   = 50;
 int  displayVoltageCount    = 50;
 volatile unsigned long int distanceBatteryDisplay = 0;   /* unsigned long — 32-bit is sufficient */
 int  displayDistanceCount   = 0;
-char numberLength           = 0;
-int  displayBatteryValue    = 0;
 
 /* Warm-up and EMA state */
 static int warmUpCounter    = 0;
@@ -219,7 +211,7 @@ void bitsCalculation1()
 
     finalBit = finalBit << 1;       /* fault blank */
 
-    writeBytes(finalBit);
+    writeBytes(finalBit);   /* bits 17:16 intentionally discarded — 16-bit shift register */
 }
 
 /* -----------------------------------------------------------------------
@@ -246,7 +238,7 @@ void bitsCalculation4()
 
     finalBit = finalBit << 1;       /* fault blank */
 
-    writeBytes(finalBit);
+    writeBytes(finalBit);   /* bits 17:16 intentionally discarded — 16-bit shift register */
 }
 
 /* -----------------------------------------------------------------------
@@ -273,7 +265,7 @@ void bitsCalculation2()
 
     finalBit = finalBit << 1;       /* fault blank */
 
-    writeBytes(finalBit);
+    writeBytes(finalBit);   /* bits 17:16 intentionally discarded — 16-bit shift register */
 }
 
 /* -----------------------------------------------------------------------
@@ -299,7 +291,7 @@ void bitsCalculation5()
 
     finalBit = finalBit << 1;       /* fault blank */
 
-    writeBytes(finalBit);
+    writeBytes(finalBit);   /* bits 17:16 intentionally discarded — 16-bit shift register */
 }
 
 /* -----------------------------------------------------------------------
@@ -326,7 +318,7 @@ void bitsCalculation3()
 
     finalBit = finalBit << 1;       /* fault blank */
 
-    writeBytes(finalBit);
+    writeBytes(finalBit);   /* bits 17:16 intentionally discarded — 16-bit shift register */
 }
 
 /* -----------------------------------------------------------------------
@@ -365,7 +357,7 @@ void bitsCalculation6()
     if (batteryLevel == 0)
         finalBit = finalBit | 1;
 
-    volatile int temp = 0;
+    int temp = 0;
     if      (batteryLevel == 4) temp = 0b1111;
     else if (batteryLevel == 3) temp = 0b111;
     else if (batteryLevel == 2) temp = 0b11;
@@ -378,7 +370,7 @@ void bitsCalculation6()
 
     finalBit = finalBit << 1;       /* fault blank */
 
-    writeBytes(finalBit);
+    writeBytes(finalBit);   /* bits 17:16 intentionally discarded — 16-bit shift register */
 }
 
 /* -----------------------------------------------------------------------
@@ -449,8 +441,7 @@ unsigned int ADC_Read_avg(unsigned char channel)
     }
     else
     {
-        adc_accum[channel] = (ADC_ALPHA_FP * raw +
-                              (256 - ADC_ALPHA_FP) * adc_accum[channel]) >> 8;
+        adc_accum[channel] = (unsigned int)(((unsigned long)ADC_ALPHA_FP * (unsigned long)raw + (unsigned long)(256U - ADC_ALPHA_FP) * (unsigned long)adc_accum[channel]) >> 8);
     }
     return adc_accum[channel];
 }
@@ -522,7 +513,7 @@ unsigned long int eeprom_distance_read()
     distanceTravelled2 = (int)Memory_Read(eepromAddress + 1);
     distanceTravelled3 = (int)Memory_Read(eepromAddress + 2);
 
-    if ((distanceTravelled1 == 255) & (distanceTravelled2 == 255) & (distanceTravelled3 == 255))
+    if ((distanceTravelled1 == 255) && (distanceTravelled2 == 255) && (distanceTravelled3 == 255))
     {
         totalDistance = 0;
         Memory_Write(eepromAddress,     0);
@@ -531,11 +522,13 @@ unsigned long int eeprom_distance_read()
         return 0;
     }
 
-    totalDistance = distanceTravelled3 * 10000 + distanceTravelled2 * 100 + distanceTravelled1;
+    totalDistance = (unsigned long)distanceTravelled3 * 10000UL
+                  + (unsigned long)distanceTravelled2 * 100UL
+                  + (unsigned long)distanceTravelled1;
     return totalDistance;
 }
 
-int eeprom_distance_write(long long int distance_write_value, long long int distance_initial_value)
+int eeprom_distance_write(unsigned long distance_write_value, unsigned long distance_initial_value)
 {
     volatile int distanceTravelled[3] = {0};
     volatile int initialDistance[3]   = {0};
@@ -612,7 +605,6 @@ void speedDisplay()
 {
     /* Integer EMA: new = (4*old + 6*current) / 10 */
     tempCurrentSpeed  = (4 * tempCurrentSpeed + 6 * currentSpeed) / 10;
-    currentSpeedDisplay = tempCurrentSpeed;
 }
 
 /* -----------------------------------------------------------------------
@@ -651,8 +643,8 @@ void batteryDisplay()
     else
     {
         /* Integer EMA: alpha = 26/256 ~ 0.1 */
-        emaBattery = (int)(((unsigned long)ADC_ALPHA_FP * (unsigned int)currentBatteryInstant +
-                            (256 - ADC_ALPHA_FP) * (unsigned int)emaBattery) >> 8);
+        emaBattery = (int)(((unsigned long)26UL * (unsigned long)(unsigned int)currentBatteryInstant +
+                            (unsigned long)(256U - ADC_ALPHA_FP) * (unsigned long)(unsigned int)emaBattery) >> 8);
 
         int increaseThreshold = -1;
         int decreaseThreshold = -1;
@@ -793,7 +785,6 @@ void handleFirstAndSecondFlags()
     }
     else
     {
-        displayBatteryValue    = currentBattery;
         displayVoltage         = 0;
         displayDistanceCount++;
         distanceBatteryDisplay = eeprom_distance;
@@ -803,7 +794,6 @@ void handleFirstAndSecondFlags()
 
 void distanceVoltageAlternatorFunction()
 {
-    numberLength = 5;
     if (isSecond > 190)
         handleStandstillLogic();
     else
@@ -816,14 +806,27 @@ void distanceVoltageAlternatorFunction()
    ----------------------------------------------------------------------- */
 void distanceWriteCalculations()
 {
-    if (distance_meters > 100000)
-    {
-        distance_kilometers  = distance_meters / 100000;
-        distance_meters     %= 100000;
-        /* FIX-5: distanceLeft set to 0 — do NOT add it again after this point */
+    unsigned long snapshot_meters;
+    unsigned long snapshot_eeprom;
 
-        distance_kilometers += eeprom_distance;
-        eeprom_distance_write(distance_kilometers, eeprom_distance);
+    GIE = 0;
+    snapshot_meters = (unsigned long)distance_meters;
+    snapshot_eeprom = eeprom_distance;
+    GIE = 1;
+
+    if (snapshot_meters > 100000)
+    {
+        unsigned long km_gained = snapshot_meters / 100000UL;
+        unsigned long meters_rem = snapshot_meters % 100000UL;
+        unsigned long new_km = snapshot_eeprom + km_gained;
+
+        GIE = 0;
+        distance_meters     = (long)meters_rem;
+        distance_kilometers = new_km;
+        eeprom_distance     = new_km;
+        GIE = 1;
+
+        eeprom_distance_write(new_km, snapshot_eeprom);
         /* distanceBatteryDisplay updated in alternator function, not here */
     }
 }
@@ -986,15 +989,14 @@ void main()
         batteryTypeIndex = (rb6 ? 0 : 2) + (rb2 ? 1 : 0);
     }
 
-    eeprom_distance    = eeprom_distance_read();
+    {
+        unsigned long dist_init = eeprom_distance_read();
+        GIE = 0;
+        eeprom_distance     = dist_init;
+        distance_kilometers = dist_init;
+        GIE = 1;
+    }
     isSecond           = (unsigned char)Memory_Read(memoryAddressInitial + eepromAddress);
-    distance_kilometers = eeprom_distance;
-    currentBattery     = (int)ADC_Read_avg(BATTERY_CHANNEL);
-    /* No float: currentBattery = batteryMultiplier * rawBatt * 5855 / 10000000 */
-    currentBattery     = (int)((unsigned long long)batteryMultiplier *
-                               (unsigned long long)currentBattery * 5855ULL / 10000000ULL);
-    currentBatteryThreshold = currentBattery;
-
     /* Main loop — ISR does the work; main consumes deferred flags */
     while (1)
     {
