@@ -60,8 +60,8 @@ volatile int currentSpeedDisplay = 0;
 
 // Timer counters
 volatile char timer1Count = 0;
-volatile char timer1IndicatorCountLeft = 0;
-volatile char timer1IndicatorCountRight = 0;
+volatile unsigned char timer1IndicatorCountLeft = 0;
+volatile unsigned char timer1IndicatorCountRight = 0;
 
 // Indicator flags
 volatile char leftIndicatorFlag = 0;
@@ -71,7 +71,7 @@ volatile char rightIndicatorFlag = 0;
 volatile int displayVoltage = 0;
 volatile int distanceVoltageTimer = 50;
 volatile int displayVoltageCount = 50;
-volatile unsigned long long int distanceBatteryDisplay = 0;
+volatile unsigned long int distanceBatteryDisplay = 0;
 volatile int displayDistanceCount = 0;
 volatile char numberLength = 0;
 

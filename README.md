@@ -81,8 +81,8 @@ Each counter increments every 32ms. At **200 counts (6.4s half-period)** the cor
 | 1 | Distance byte 0 (km % 100) |
 | 2 | Distance byte 1 ((km / 100) % 100) |
 | 3 | Distance byte 2 ((km / 10000) % 100) |
-| 5 | Battery multiplier − 300 (255 = uncalibrated sentinel) |
-| 6 | Standstill session marker (`isSecond`, loaded at boot) |
+| 5 | Standstill session marker (`isSecond`, loaded at boot) |
+| 6 | Battery multiplier − 300 (255 = uncalibrated sentinel) |
 
 Distance is packed as three base-100 bytes, supporting up to 999,999 km. Only bytes that changed are written to conserve EEPROM write cycles (up to 10 retries per byte).
 
