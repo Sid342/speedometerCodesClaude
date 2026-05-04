@@ -73,8 +73,8 @@ volatile long int          distance_meters    = 0;
 /* Battery Variables */
 int currentBattery          = 0;
 int currentBatteryThreshold = 0;
-int currentBatteryInstant   = 0;
-int emaBattery              = 0;
+volatile int currentBatteryInstant   = 0;
+volatile int emaBattery              = 0;
 
 /* Battery Display Variables */
 volatile unsigned char batteryLevel = 4;
@@ -102,7 +102,7 @@ volatile char rightIndicatorFlag = 0;
 volatile int  displayVoltage       = 0;
 int  distanceVoltageTimer   = 50;
 int  displayVoltageCount    = 50;
-unsigned long int distanceBatteryDisplay = 0;   /* unsigned long — 32-bit is sufficient */
+volatile unsigned long int distanceBatteryDisplay = 0;   /* unsigned long — 32-bit is sufficient */
 int  displayDistanceCount   = 0;
 char numberLength           = 0;
 int  displayBatteryValue    = 0;
@@ -757,7 +757,7 @@ void resetDisplayCounters()
 void handleStandstillLogic()
 {
     if (isSecond == 200)
-        Memory_Write(eepromAddress + memoryAddressInitial, 2);
+        pendingStandstillWrite = 1;
 
     /* FIX-10: underflow guard */
     if (isSecond > 0) isSecond--;
@@ -1007,9 +1007,7 @@ void main()
         if (pendingStandstillWrite)
         {
             pendingStandstillWrite = 0;
-            /* standstill marker already written in handleStandstillLogic
-               when isSecond == 200; nothing extra needed here unless
-               additional deferred standstill logic is added */
+            Memory_Write(eepromAddress + memoryAddressInitial, 2);
         }
         asm("nop");
     }
