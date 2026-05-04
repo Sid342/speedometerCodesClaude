@@ -1,231 +1,210 @@
-# Saarthak v1.0.1 — EV Speedometer Firmware
+# City Life Lithium v2.1.4 — EV Speedometer Firmware
 
-PIC16F microcontroller firmware for an electric vehicle dashboard. Controls a multiplexed 7-segment LED display showing speed, odometer, battery level, and battery voltage. Supports four battery types (48V/60V × Lead Acid/Lithium) auto-detected via hardware jumpers.
+This is the production firmware for the **City Life EV** speedometer, targeting a **PIC16F (CMS79F series)** microcontroller running at **16 MHz** on an internal oscillator. The firmware drives a multiplexed 7-segment + LED display over a serial shift-register chain, reads vehicle speed via ADC, accumulates trip distance, manages a 4-bar battery level indicator with hysteresis, and persists odometer data to EEPROM. Version 2.1.4 adds support for four battery chemistries (48 V Lithium, 60 V Lithium, 64 V Lithium, and 48 V Lead Acid) selected at boot via two GPIO pins, raises the maximum displayed speed to 45 km/hr, introduces an EEPROM validity flag, and incorporates 16 targeted firmware fixes that eliminate float arithmetic, ISR-unsafe EEPROM writes, dead code, and integer-type hazards.
 
 ---
 
 ## Hardware Overview
 
-| Pin | Direction | Function |
-|-----|-----------|----------|
-| RA1 | Output | Shift register — data |
-| RA2 | Output | Shift register — clock |
-| RA3 | Output | Shift register — latch |
-| RA5 | Output | VCC1 display group enable (active LOW) |
-| RA6 | Output | VCC2 display group enable (active LOW) |
-| RB0 | Output | VCC3 display group enable (active LOW) |
-| RB2 | Input | Headlight status + battery type selector |
-| RB3 | Input | Reverse gear indicator |
-| RB4 | Input | Left turn indicator |
-| RB5 | Input | Right turn indicator |
-| RB6 | Input | Battery type selector |
-| ADC ch9 | Analog in | Battery voltage (resistor divider) |
-| ADC ch15 | Analog in | Motor controller speed voltage |
+### Pin Assignments
 
-**Battery type detection (RB2, RB6 hardware jumpers):**
+| Pin  | Direction | Function                                              |
+|------|-----------|-------------------------------------------------------|
+| RA1  | Output    | Shift-register DATA                                   |
+| RA2  | Output    | Shift-register CLOCK                                  |
+| RA3  | Output    | Shift-register LATCH                                  |
+| RA4  | Output    | Display power / boot sequencing                       |
+| RA5  | Output    | VCC1 — display multiplexer segment 1                  |
+| RA6  | Output    | VCC2 — display multiplexer segment 2                  |
+| RB0  | Output    | VCC3 — display multiplexer segment 3                  |
+| RB2  | Input (pull-up) | Battery type select bit 1 (MSB)                |
+| RB3  | Input     | Reverse signal (active-LOW: 0 V = reverse ON)         |
+| RB4  | Input (pull-up) | Left indicator switch                          |
+| RB5  | Input     | Right indicator switch                                |
+| RB6  | Input (pull-up) | Battery type select bit 0 (LSB)                |
+| AN9  | Analog in | Battery voltage (ADC channel 9)                       |
+| AN15 | Analog in | Speed/throttle voltage (ADC channel 15)               |
 
-| RB2 | RB6 | Battery Type |
-|-----|-----|-------------|
-| 1 | 1 | 48V Lead Acid |
-| 0 | 1 | 60V Lead Acid |
-| 1 | 0 | 48V Lithium |
-| 0 | 0 | 60V Lithium |
+### Battery Type Detection (RB2 x RB6 matrix)
 
-**Display:** Two chained 16-bit shift registers (32-bit chain) driving a multiplexed 7-segment LED matrix across 3 VCC groups. VCC groups are cycled by the Timer1 ISR at ~32ms per group → ~10Hz full frame refresh.
+Battery type is read **once at boot** and stored in `batteryTypeIndex`.
+
+| RB2 | RB6 | batteryTypeIndex | Battery Type   | ADC Thresholds (L4/L3/L2/L1) |
+|-----|-----|-----------------|----------------|-------------------------------|
+| 1   | 1   | 0               | 48 V Lithium   | 525 / 518 / 509 / 500         |
+| 1   | 0   | 1               | 64 V Lithium   | 659 / 651 / 638 / 600         |
+| 0   | 1   | 2               | 60 V Lithium   | 623 / 612 / 602 / 595         |
+| 0   | 0   | 3               | 48 V Lead Acid | 498 / 489 / 480 / 473         |
+
+Index formula: `batteryTypeIndex = (rb2 ? 0 : 2) + (rb6 ? 0 : 1)`
+
+Thresholds represent the computed `emaBattery` ADC count at which each bar lights up (L4 = full, L1 = nearly empty).
 
 ---
 
 ## Architecture
 
-### Timing — Everything runs off Timer1
+### Timer1 ISR (~32 ms) — Task Scheduler
 
-Timer1 fires an interrupt every **32ms** (16MHz oscillator, prescaler 1:8). The ISR drives two independent counters:
+The firmware is entirely event-driven from a single Timer1 ISR that fires every ~32 ms. The ISR rotates display bit-planes and dispatches tasks on a `timer1Count` schedule:
 
-**`bitsTimer` (1→2→3→1…) — Display multiplexer**
+| timer1Count value | Task                              | Approx. period |
+|-------------------|-----------------------------------|----------------|
+| 5                 | `currentSpeedDistanceCalculations` | 160 ms        |
+| 15                | `speedDisplay`                    | 480 ms         |
+| 20                | `batteryDisplay`                  | 640 ms         |
+| 30                | `distanceVoltageAlternatorFunction` | 960 ms       |
+| 40 (reset to 0)   | `distanceWriteCalculations`       | 1280 ms        |
 
-Each ISR tick activates one VCC group and latches the corresponding display data:
+Display bit-planes rotate via `bitsTimer` (1 to 2 to 3 to 0) every ISR tick, giving a ~96 ms full-frame refresh at three multiplexed VCC segments.
 
-```
-bitsTimer=1 → bitsCalculation4() + bitsCalculation1() → VCC1 on (RA5=0)
-bitsTimer=2 → bitsCalculation5() + bitsCalculation2() → VCC2 on (RA6=0)
-bitsTimer=3 → bitsCalculation6() + bitsCalculation3() → VCC3 on (RB0=0)
-```
-
-The two `bitsCalculation` calls per group fill the 32-bit shift register chain (16 bits each). `latchBytes()` then commits all 32 outputs atomically.
-
-**`timer1Count` (0→40→0) — Task scheduler**
-
-| Count | Real time | Task |
-|-------|-----------|------|
-| 5 | 160ms | `currentSpeedDistanceCalculations()` — ADC read, speed compute, distance accumulate |
-| 15 | 480ms | `speedDisplay()` — smooth speed for display |
-| 20 | 640ms | `batteryDisplay()` — ADC read, EMA filter, battery level update |
-| 30 | 960ms | `distanceVoltageAlternatorFunction()` — switch distance/voltage display |
-| 40 | 1280ms | `distanceRolloverCheck()` — check for km rollover, flag EEPROM write |
+Indicator blinking: `timer1IndicatorCountLeft/Right` count ISR ticks; at 200 ticks (~6.4 s) the flag toggles.
 
 ### EEPROM Layout
 
-| Address | Content |
-|---------|---------|
-| 1 | Distance byte 0 (km % 100) |
-| 2 | Distance byte 1 ((km / 100) % 100) |
-| 3 | Distance byte 2 ((km / 10000) % 100) |
-| 5 | Battery multiplier − 300 (255 = uncalibrated) |
-| 6 | Standstill session marker |
+| Address                       | Bytes | Contents                         | Notes                              |
+|-------------------------------|-------|----------------------------------|------------------------------------|
+| 1 (`eepromAddress`)           | 1     | Distance units group (00-99)     | Rightmost 2-digit group            |
+| 2                             | 1     | Distance tens group (00-99)      | Middle 2-digit group               |
+| 3                             | 1     | Distance thousands group (00-99) | Leftmost 2-digit group             |
+| 4 (`EEPROM_VALID_ADDR`)       | 1     | Valid flag = 0xA5                | Checked on read; set on write      |
+| 5 (`eepromAddress + memoryAddressInitial`) | 1 | Standstill state byte  | Written = 2 at standstill          |
+| 6 (`eepromAddress + batteryMultiplierAddress`) | 1 | batteryMultiplier - 300 | Calibration offset              |
 
-Distance is packed as three base-100 bytes, supporting up to 999,999 km. Only bytes that changed are written to conserve EEPROM write cycles.
+Distance is encoded as three 2-digit packed bytes. `totalDistance = byte3 x 10000 + byte2 x 100 + byte1`.
 
-EEPROM writes are **deferred to the main loop** via `pendingDistanceWrite` and `pendingStandstillWrite` flags — never written inside the ISR, which would stall the display.
+The **EEPROM valid flag** (address 4, value 0xA5) is checked whenever the distance is read at boot. If absent or any byte is 0xFF (erased), all distance bytes are cleared and the flag is written. The flag is re-written after every successful distance write, so partial writes are detected on the next boot.
 
 ### Speed Algorithm
 
-```
-ADC ch15 → fixed-point EMA (α≈0.30) → scale to speed-voltage → km/h linear formula → zero deadband → display
-```
+1. ADC channel 15 is read via `ADC_Read_avg` (fixed-point EMA, alpha ~0.1).
+2. Raw ADC value is scaled: `scaledVoltage = raw x 21361 / 100000`.
+3. Clipped to [0, 218].
+4. If `scaledVoltage < 14`: speed = 0.
+5. Otherwise: `currentSpeed = (scaledVoltage - 14) x 45 / 204` (km/hr, max 45).
 
-Fixed-point EMA accumulator (`emaSpeedRaw`) scaled ×256 to preserve fractional precision without floating point:
-```c
-accumulator = (alpha_fp * new_sample + (256 - alpha_fp) * accumulator) >> 8
-```
-
-Speed formula: `km/h = (speedVoltage - 30) × 0.165` for voltages 30–300. Above 300 → `maxSpeed`.
-
-Zero deadband: speeds below `SPEED_ZERO_DEADBAND` (5 km/h) are displayed as 0 to suppress noise at rest.
+This replaces the original `voltageStepFunction` and float-based formula entirely with integer arithmetic.
 
 ### Distance Algorithm
 
-Distance is accumulated in **millimeters** (integer, no floating point):
-```c
-delta_mm = (currentSpeed + initialSpeed) * DIST_K / 2
-delta_mm = delta_mm * DISTANCE_CAL_NUM / DISTANCE_CAL_DEN   // customer calibration
-distance_mm += delta_mm
+Distance accumulates in `distance_meters` (internal units where 100000 = 1 km):
+
+```
+distance_meters += (currentSpeed + initialSpeed) x 21545 / 100000
 ```
 
-When `distance_mm ≥ 1,000,000` (= 1 km), `distance_kilometers` increments and `distance_mm` keeps the remainder. The `DISTANCE_CAL_NUM / DISTANCE_CAL_DEN` ratio allows per-customer odometer correction without reflashing logic.
+The factor 21545 = 155 x 139 derives from `distanceMultiplier (0.155) x 13.9 (m/s conversion factor) x 1000 x 100`. When `distance_meters` exceeds 100000, one kilometre is added to `distance_kilometers` and `distance_meters` is reduced by modulo. The write to EEPROM is deferred to the main loop via `pendingDistanceWrite`.
 
-### Battery Level Algorithm
+### Battery Algorithm (upTimer/downTimer hysteresis)
 
-Battery voltage read from ADC ch9, scaled by `adc_multiplier × batteryMultiplier`, filtered through a fixed-point EMA (α≈0.20). Level (0–4 bars) updated via asymmetric hysteresis timers:
+Battery voltage is read via ADC channel 9, scaled by `batteryMultiplier` (calibrated at boot from EEPROM), and smoothed with a fixed-point EMA (alpha ~0.1).
 
-- **Increase** (faster): reading must stay above `threshold + HYSTERESIS_BUFFER` for `batterySamplingUp` consecutive samples (~2 min)
-- **Decrease** (slower): reading must stay below `threshold − HYSTERESIS_BUFFER_DOWN` for `batterySamplingDown` consecutive samples (~27 min)
+Level transitions require sustained readings above/below threshold:
 
-Asymmetry prevents battery sag under acceleration load from dropping the displayed bar.
+- **Level increase**: `emaBattery >= threshold + HYSTERESIS_BUFFER` for `batterySamplingUp` (100) consecutive ISR calls at timer1Count==20.
+- **Level decrease**: `emaBattery < threshold` for `batterySamplingDown` (1300) consecutive calls.
+- A reversal counter (`upResetCounter`, `downResetCounter`) resets the progress timer if 20 consecutive readings go the opposite direction, preventing false transitions from momentary voltage spikes or dips.
 
-Thresholds are selected at boot from a 4×4 const table indexed by `batteryTypeIndex` (derived once from RB2/RB6 jumpers).
-
-### Battery Multiplier Auto-Calibration
-
-On first boot (EEPROM address 5 = 0xFF), the firmware reads the battery ADC and computes a scaling factor to hit a 50.2V reference. Stored as `batteryMultiplier − 300` in EEPROM (range 300–555). On subsequent boots, the stored value is loaded. This compensates for resistor divider tolerance variation between units.
-
-To force recalibration: write 0xFF to EEPROM address 5.
+Warm-up: the first `WARM_UP_PERIOD` (5) battery samples are discarded; on sample 6 the initial `batteryLevel` is set directly from the raw EMA.
 
 ---
 
 ## Customer Configuration
 
-All customer-adjustable parameters are at the **top of the file** in the `CUSTOMER CONFIGURATION` section:
-
-```c
-#define DISTANCE_CAL_NUM    10    // Odometer calibration numerator
-#define DISTANCE_CAL_DEN    10    // Odometer calibration denominator
-#define maxSpeed            45    // Vehicle top speed (km/h)
-#define batterySamplingUp   100   // Samples to increase a battery bar (~2 min)
-#define batterySamplingDown 1300  // Samples to decrease a battery bar (~27 min)
-```
-
-**Odometer calibration examples:**
-
-| Observed reading | Correction | NUM | DEN |
-|-----------------|------------|-----|-----|
-| 0.9 km per real km | ×1.11 | 10 | 9 |
-| 0.8 km per real km | ×1.25 | 10 | 8 |
-| 1.0 km per real km (no correction) | ×1.00 | 10 | 10 |
+| Define                  | Default | Description                                              |
+|-------------------------|---------|----------------------------------------------------------|
+| `batterySamplingDown`   | 1300    | ISR ticks below threshold required to drop one bar       |
+| `batterySamplingUp`     | 100     | ISR ticks above threshold required to raise one bar      |
+| `HYSTERESIS_BUFFER`     | 2       | ADC count hysteresis added to increase threshold         |
+| `WARM_UP_PERIOD`        | 5       | Battery samples discarded at startup                     |
+| `maxSpeed`              | 45      | Maximum displayed speed (km/hr)                          |
+| `speedMultiplier`       | 350     | Resistor divider ratio for speed ADC                     |
+| `ADC_ALPHA_FP`          | 26      | EMA alpha numerator out of 256 (~0.1)                    |
+| `EEPROM_VALID_FLAG`     | 0xA5    | Magic byte for EEPROM validity check                     |
+| `BATTERY_TABLE[4][4]`   | see code | ADC thresholds per battery type (4 types x 4 levels)   |
 
 ---
 
 ## Function Reference
 
-| Function | Purpose | Called by |
+| Function | Purpose | Called By |
 |----------|---------|-----------|
-| `calculate_abs(value)` | Integer absolute value | `currentSpeedDistanceCalculations` |
-| `writeBytes(bitFinal)` | Clock 16 bits into shift register (LSB first) | `bitsCalculation1–6` |
-| `latchBytes()` | Pulse RA3 to commit shift register outputs | `Timer1_Isr` |
-| `display_number(num)` | Map digit 0–9 to 7-segment bitmask | `bitsCalculation1–5` |
-| `bitsCalculation1()` | Build VCC1 low word: km/hr LED, headlight, indicators, km/V label, distance units digit | `Timer1_Isr` |
-| `bitsCalculation2()` | Build VCC2 low word: speed units digit, distance 2nd digit | `Timer1_Isr` |
-| `bitsCalculation3()` | Build VCC3 low word: speed units digit, distance 3rd digit | `Timer1_Isr` |
-| `bitsCalculation4()` | Build VCC1 high word: speed tens digit, distance 4th digit | `Timer1_Isr` |
-| `bitsCalculation5()` | Build VCC2 high word: speed tens digit, company logo, distance 5th digit | `Timer1_Isr` |
-| `bitsCalculation6()` | Build VCC3 high word: ready LEDs, left indicator, battery bars, low battery LED | `Timer1_Isr` |
-| `timer1_Initialize()` | Configure Timer1: 32ms period, prescaler 1:8, enable interrupts | `main` |
-| `ADC_Read(channel)` | Raw 12-bit ADC read, 2.4V internal ref, ~256µs conversion | `ADC_Read_avg_fp` |
-| `ADC_Read_avg_fp(channel, accumulator, alpha_fp)` | Fixed-point EMA-filtered ADC read | `currentSpeedDistanceCalculations`, `batteryDisplay`, `batteryMultiplierCalculation`, `main` |
-| `Memory_Read(Addr)` | Read one byte from EEPROM | `eeprom_distance_read`, `batteryMultiplierCalculation`, `main` |
-| `Memory_Write(Addr, Value)` | Write one byte to EEPROM (unlock seq 0x55/0xAA) | `eeprom_distance_write`, `batteryMultiplierCalculation`, main loop |
-| `eeprom_distance_read()` | Read 3-byte packed distance from EEPROM; reset to 0 if blank | `main` |
-| `eeprom_distance_write(write_val, init_val)` | Write 3-byte packed distance; only writes changed bytes; retry up to 10× | main loop |
-| `currentSpeedDistanceCalculations()` | ADC read → EMA → km/h → accumulate distance_mm | `Timer1_Isr` (count=5) |
-| `speedDisplay()` | Average currentSpeed into display value | `Timer1_Isr` (count=15) |
-| `batteryDisplay()` | ADC → EMA → hysteresis timers → batteryLevel | `Timer1_Isr` (count=20) |
-| `setDisplayAndTimer(timer, dist, volt)` | Set display alternator timing | `handleFirstAndSecondFlags` |
-| `resetDisplayCounters()` | Reset display cycle counters | `handleFirstAndSecondFlags` |
-| `handleStandstillLogic()` | Voltage display when parked (isSecond countdown) | `distanceVoltageAlternatorFunction` |
-| `handleFirstAndSecondFlags()` | Alternate distance/voltage with timing counters | `distanceVoltageAlternatorFunction` |
-| `distanceVoltageAlternatorFunction()` | Top-level: standstill vs moving display mode | `Timer1_Isr` (count=30) |
-| `distanceRolloverCheck()` | Detect km rollover, set pendingDistanceWrite flag | `Timer1_Isr` (count=40) |
-| `batteryMultiplierCalculation()` | Load or auto-calibrate battery scaling factor from EEPROM | `main` |
-| `Timer1_Isr()` | ISR every 32ms: drives display multiplex + task scheduler | hardware |
-| `main()` | Init MCU, GPIO, calibration, Timer1, boot display; then main loop | — |
+| `main` | Hardware init, boot sequence, main loop (deferred EEPROM writes) | Startup |
+| `timer1_Initialize` | Configure Timer1 for ~32 ms ISR | `main` |
+| `Timer1_Isr` | Display multiplex, task dispatch on `timer1Count` | Hardware ISR |
+| `ADC_Read` | Single raw 12-bit ADC conversion with timeout | `ADC_Read_avg` |
+| `ADC_Read_avg` | Fixed-point EMA-smoothed ADC read per channel | Speed, battery functions |
+| `Memory_Read` | Read single byte from EEPROM | EEPROM helpers, init |
+| `Memory_Write` | Write single byte to EEPROM with unlock sequence | EEPROM helpers, main |
+| `eeprom_distance_read` | Read 5-digit odometer from EEPROM; validate flag | `main` |
+| `eeprom_distance_write` | Write 5-digit odometer to EEPROM; update valid flag | main loop |
+| `batteryMultiplierCalculation` | Calibrate `batteryMultiplier` from EEPROM or live ADC | `main` |
+| `currentSpeedDistanceCalculations` | Compute speed (fixed-point) and accumulate distance | ISR case 5 |
+| `speedDisplay` | EMA-smooth speed for display | ISR case 15 |
+| `batteryDisplay` | EMA battery, hysteresis level logic | ISR case 20 |
+| `distanceVoltageAlternatorFunction` | Route display between distance and voltage | ISR case 30 |
+| `distanceWriteCalculations` | km rollover, set `pendingDistanceWrite` | ISR case 40 |
+| `handleStandstillLogic` | Display voltage at standstill; set `pendingStandstillWrite` | `distanceVoltageAlternatorFunction` |
+| `handleFirstAndSecondFlags` | Boot display sequence (distance / voltage alternation) | `distanceVoltageAlternatorFunction` |
+| `setDisplayAndTimer` | Set display timer counters | `handleFirstAndSecondFlags` |
+| `resetDisplayCounters` | Reset display rotation counters | `handleFirstAndSecondFlags` |
+| `writeBytes` | Shift 16 bits into display shift registers | All `bitsCalculationN` |
+| `latchBytes` | Pulse latch pin to update display outputs | All `bitsCalculationN` |
+| `display_number` | Encode 0-9 to 7-segment pattern | All `bitsCalculationN` |
+| `bitsCalculation1` | Bit-plane 1: indicators, km/V labels, units digit | ISR bitsTimer==1 |
+| `bitsCalculation2` | Bit-plane 2: speed units, distance 2nd digit | ISR bitsTimer==2 |
+| `bitsCalculation3` | Bit-plane 3: speed units, distance 3rd digit | ISR bitsTimer==3 |
+| `bitsCalculation4` | Bit-plane 4: speed tens, distance 4th digit | ISR bitsTimer==1 |
+| `bitsCalculation5` | Bit-plane 5: speed tens, distance 5th digit | ISR bitsTimer==2 |
+| `bitsCalculation6` | Bit-plane 6: ready/logo, battery bars, left indicator | ISR bitsTimer==3 |
+| `calculate_abs` | Integer absolute value | utility |
 
 ---
 
 ## Bugs Fixed
 
-### Critical (were breaking core functionality)
+### Critical
 
-| # | Bug | Fix |
-|---|-----|-----|
-| 1 | `isSecond` declared as signed `char` — EEPROM values 128–255 wrapped to negative, comparisons to 190/200/225 always false, entire standstill mode broken | Changed to `unsigned char` |
-| 2 | `T1CON = 0b00000001` — prescaler 1:1 → 16ms timer period. All timing code assumed 32ms (prescaler 1:8). Correct value `0b00110001` was literally sitting commented out on the same line | Restored `T1CON = 0b00110001` |
-| 3 | `ADC_Read` returned bare `return;` (no value) on timeout — undefined behavior, caller received garbage register contents as ADC reading | Return `0` on timeout |
-| 4 | `EECON1 | = 0x10` — space between `\|` and `=` made this a no-op. EEPROM write unlock bit never set. All odometer saves silently failed | Fixed to `EECON1 \|= 0x10` |
-| 5 | `eeprom_distance_write` initialized `flag[3] = {0}`. Unchanged bytes left flags at 0, causing success check to return failure. Odometer not written even when it should be | Initialize `flag[3] = {1, 1, 1}`; set to 0 only before a write attempt |
-| 6 | `distanceWriteCalculations` added distance again after km rollover modulo — double-counting every time the odometer crossed a km boundary | Removed redundant distance add; renamed to `distanceRolloverCheck` |
-| 7 | EEPROM writes called directly inside ISR (`handleStandstillLogic`, `distanceWriteCalculations`) — 2.5ms write blocks display multiplexing → visible flicker; also called `GIE=0` inside an ISR | Deferred via `pendingDistanceWrite` / `pendingStandstillWrite` flags; actual writes happen in `main()` loop |
-| 8 | `voltageStepFunction` capped return at 240; speed formula checked `>= 300` for max speed — max speed was unreachable, `maxSpeed = 45` was never displayed | Removed step function; EMA-smoothed voltage now reaches 300+ |
-| 9 | Missing `volatile` on all ISR-modified globals — compiler free to cache in registers, causing stale reads | Added `volatile` to all ISR-shared globals |
+| # | Bug | Fix Applied |
+|---|-----|-------------|
+| FIX-1 | `T1CON = 0b00000001` set prescaler 1:1; Timer1 fired 8x too fast, making all time-based calculations wrong | Set `T1CON = 0b00110001` (prescaler 1:8) |
+| FIX-2 | `EECON1 | = 0x10` (space in compound operator) was a compile/runtime error leaving EECON1 unset; EEPROM writes silently failed | Changed to `EECON1 |= 0x10` |
+| FIX-3 | `ADC_Read` timeout path returned from a `long int` function with no value (undefined behaviour; garbage on stack used as ADC reading) | Added `return 0;` |
+| FIX-6 | `Memory_Write` called from inside ISR-dispatched functions; EEPROM write timing loop stalled display refresh for 2.5 ms per write | All EEPROM writes deferred to main loop via `pendingDistanceWrite` / `pendingStandstillWrite` flags |
+| FIX-9 | ISR-shared globals (`currentSpeed`, `distance_*`, `batteryLevel`, `emaBattery`, `timer1Count`, etc.) not declared `volatile`; compiler cached them in registers making ISR updates invisible to main | Added `volatile` to all ISR-shared globals |
+| Critical type | `eeprom_distance_write` took `long long` parameters; unnecessary 64-bit on 8-bit MCU | Changed to `unsigned long` |
+| Critical type | Distance reconstruction used `int` multiplication overflowing on a 16-bit target | Changed to `(unsigned long)distanceTravelled3 * 10000UL + ...` |
+| Critical type | 32-bit `distance_kilometers` / `eeprom_distance` read/written non-atomically from both ISR and main | Wrapped with `GIE=0; ... GIE=1;` guards |
 
-### Major (wrong behavior)
+### Major
 
-| # | Bug | Fix |
-|---|-----|-----|
-| 10 | `ADC_Read_avg` EMA used float constants with integer accumulator — fractional part truncated every iteration, filter gave near-raw output | Replaced with fixed-point EMA (`ADC_Read_avg_fp`) |
-| 11 | Double ADC read in speed calc — first result used, second stored in unused global `speedVoltage` | Single read using `ADC_Read_avg_fp` |
-| 12 | `speedDisplay` only updated `currentSpeedDisplay` every 8 calls (1.92s lag) | Updates every call |
-| 13 | `BATTERY_THRESHOLDS[4]` stack-allocated inside `batteryDisplay` on every call | Moved to `static const BATTERY_TABLE[4][4]` — allocated once in flash |
-| 14 | Battery type (RB2/RB6) read inside `batteryDisplay` on every call — those are hardware jumpers, never change | Derived once at boot, stored in `batteryTypeIndex` |
-| 15 | `batteryMultiplierCalculation` stored `batteryMultiplier − 300` in EEPROM (`unsigned char`) with no bounds check — overflow silent | Clamped to 300–555 before store |
-| 16 | `TMR0IE` enabled in `INTCON = 0xE0` with no Timer0 handler — spurious ISR entries | Changed to `INTCON = 0xC0` |
-| 17 | `isFirst` declared as `signed char`, incremented past 127 — undefined behavior overflow | Changed to `unsigned char` |
-| 18 | `eeprom_distance_write` took `long long int` parameters — 64-bit on a PIC wastes stack | Changed to `unsigned long int` |
+| # | Bug | Fix Applied |
+|---|-----|-------------|
+| FIX-4 | `flag[3]` initialised to `{0,0,0}`; if a byte did not need rewriting the flag stayed 0 and the success check always failed, preventing valid flag from being set | Initialised to `{1,1,1}`; bytes needing writing set flag to 0 before the write loop |
+| FIX-5 | After km rollover a re-add of the distance formula below the modulo could double-count meters accumulated during the rollover tick | Removed the re-add; rollover path is clean with a single `%=` |
+| FIX-7 | `ADC_Read_avg` used float EMA called from ISR; PIC16F has no FPU — each float op emits dozens of instructions | Replaced with fixed-point integer EMA: `acc = (26 * raw + 230 * acc) >> 8` |
+| FIX-8 | `voltageStepFunction` introduced 5-count ADC quantisation steps causing speed to jump discretely; float speed multiply via `adc_multiplier_speed` | Removed `voltageStepFunction`; replaced with continuous linear integer formula; max speed corrected to 45 |
+| FIX-10 | `isSecond--` had no underflow guard; `isSecond` was `char` (signed) and wrapped to 127 at 0, re-triggering standstill logic indefinitely | Changed to `unsigned char`; guard: `if (isSecond > 0) isSecond--` |
+| FIX-11 | `speedDisplay` updated `currentSpeedDisplay` only every 8 calls; display lagged speed by ~3.8 s | Removed the 8-call gate; `currentSpeedDisplay` updated every call |
+| FIX-13 | `batteryDisplay` re-read `RB2` and `RB6` every 640 ms and rebuilt threshold array from if-else; wire noise could change battery type mid-ride | Battery type pins read once at boot into `batteryTypeIndex`; all calls index into `BATTERY_TABLE` |
+| FIX-15 | `batteryMultiplier` had no bounds clamp; corrupt EEPROM values could produce out-of-range multipliers silently | Clamped to [300, 554] after both EEPROM read-back and live calibration |
+| FIX-batteryMultiplierCalc | `batteryMultiplierCalculation` used float divide to compute `batteryMultiplier` | Replaced with integer: `502 x 10000000 / (raw x 5855)` |
+| FIX-12 | Battery threshold arrays rebuilt on stack every 640 ms as local `int[4]` | Moved to `static const unsigned int BATTERY_TABLE[4][4]` in flash |
 
 ### Dead Code Removed
 
-| Item | Reason |
-|------|--------|
-| `roundBatteryValue()` | Defined but never called anywhere |
-| `voltageStepFunction()` | Replaced by EMA smoothing |
-| `ADC_Read_avg()` | Replaced by `ADC_Read_avg_fp()` |
-| `leftIndicatorFlag`, `rightIndicatorFlag` | Declared, never read or written |
-| `currentBatteryThreshold` | Set but never used |
-| `speedVoltage` (global) | Written in speed calc, never read |
-| `initialSpeedVoltage` | Part of removed step-function hysteresis |
-| `# define Data_EEP` | Empty define, never referenced |
-| `# define maxSpeedVoltage 340` | Defined but speed formula hardcoded 300 |
-| `# define maxSpeedMultiplier` | Replaced by literal in formula |
-| `# define EMA_ALPHA 0.2` | Replaced by `EMA_ALPHA_FP = 51` |
-| `# define distanceMultiplier` | Replaced by `DIST_K` |
+| Symbol | Reason removed |
+|--------|----------------|
+| `currentSpeedDecimal` | Written but never read in any calculation |
+| `initialSpeedDecimal` | Written but never read |
+| `speedVoltage` | Assigned redundantly alongside `currentSpeedVoltage`; never read elsewhere |
+| `roundBatteryValue()` | Defined but never called |
+| `voltageStepFunction()` | Replaced by FIX-8 inline formula |
+| Float `ADC_Read_avg` (original) | Replaced by FIX-7 fixed-point version |
+| `EMA_ALPHA` float define (0.2) | Replaced by `ADC_ALPHA_FP = 26` |
+| `adc_multiplier` float define | Folded into integer constants in battery functions |
+| `adc_multiplier_speed` float define | Folded into integer constant 21361 in speed formula |
+| `maxSpeedVoltage`, `maxSpeedMultiplier` | Replaced by FIX-8 formula constants |
 
 ---
 
@@ -233,35 +212,38 @@ All customer-adjustable parameters are at the **top of the file** in the `CUSTOM
 
 | Area | Change | Benefit |
 |------|--------|---------|
-| **Speed EMA** | Float EMA → fixed-point integer EMA (`alpha_fp / 256`) | No software float multiply in ISR; correct smoothing |
-| **Speed step function** | Removed `voltageStepFunction` (5V quantization) | Smooth display; no step-boundary jumps |
-| **Battery EMA** | Same fix — float → fixed-point | Correct filter behavior; battery level responds to real voltage |
-| **Battery table** | Stack-allocated local array → `static const` flash array | Eliminates per-call stack allocation; one lookup |
-| **Battery type** | RB2/RB6 read every `batteryDisplay` call → read once at boot | Removes redundant pin reads 20× per second |
-| **Distance math** | Float `distanceMultiplier × speed × 13.9` → integer `speed × DIST_K` | Integer-only ISR path; no software float |
-| **Distance units** | Opaque "distance_meters" (not actually meters) → `distance_mm` in millimeters | Explicit units, same precision |
-| **EEPROM writes** | Writes inside ISR → deferred flag → main loop | ISR never blocks for 2.5ms; no display flicker on km rollover |
-| **Speed display lag** | 8-call gate (1.92s) → immediate average | Display reacts within one 480ms `speedDisplay` cycle |
-| **ADC reads** | Two reads per speed calc (second discarded) → one | Saves ~256µs per speed sample in ISR |
-| **Customer config** | Constants scattered in code → top-of-file `CUSTOMER CONFIGURATION` block | One place to change per-vehicle settings |
-| **Odometer calibration** | Hardcoded 0.9× error baked into constant → `DISTANCE_CAL_NUM/DEN` ratio | Per-customer correction without logic changes |
+| ADC averaging | Float EMA replaced with fixed-point integer EMA (alpha = 26/256) | Eliminates software float library (~300-500 bytes); safe to call from ISR |
+| Speed formula | `voltageStepFunction` + float multiply replaced with single integer expression | Removes quantisation artefacts; ~5x fewer instructions |
+| Battery calibration | Float divide replaced with 64-bit integer divide done once at boot | Float library not pulled in for boot path |
+| Battery thresholds | Stack-allocated `int[4]` rebuilt every call replaced with `static const` in flash | Eliminates 8-byte stack frame and 4-element construction per call |
+| Battery type selection | if/else if/else re-evaluated every 640 ms replaced with index into `BATTERY_TABLE` at boot | Constant-time O(1) lookup; eliminates GPIO re-read |
+| EEPROM safety | EEPROM writes moved out of ISR to deferred flags consumed in main loop | Prevents multi-millisecond ISR stalls; display no longer drops frames during writes |
+| Volatile correctness | All ISR-shared globals marked `volatile` | Prevents compiler from eliding ISR-visible writes |
+| Distance rollover | Re-add after modulo removed | Eliminates potential double-add of ~4 km per rollover event |
+| isSecond underflow | unsigned char + guard | Eliminates phantom standstill re-trigger at counter wrap |
 
 ---
 
 ## Known Limitations / Future Work
 
-| Item | Notes |
-|------|-------|
-| Indicator blink | `timer1IndicatorCountLeft/Right` increment but blink output logic not implemented. Indicators pass through RB4/RB5 directly. |
-| Boot display lag | Battery level defaults to 4 bars for first ~3.2s (5 warm-up samples × 640ms). Intentional stability tradeoff. |
-| Float in boot calibration | `batteryMultiplierCalculation` uses one float divide — acceptable since it runs once at boot only. |
-| `DIST_K = 22` approximation | Approximate of 22.22 — accumulates ~0.9% error per km. Use `DISTANCE_CAL_NUM/DEN` to compensate. |
-| Standstill detection | Currently uses EEPROM-persisted `isSecond` counter, not live speed. Future improvement: derive from `currentSpeed == 0`. |
+- **Indicator blink period**: `timer1IndicatorCountLeft/Right` wraps at 200 ticks (200 x 32 ms = 6.4 s). This is unusually slow; the counter limit should be reduced to ~15-16 (~0.5 s half-period) to match legal blink rates.
+- **EEPROM wear**: Distance is written every ~1.28 s of driving. At 1000 km this is roughly 780 000 writes, within the 1 M erase cycle limit. The write-on-change-only check (`distanceTravelled[i] != initialDistance[i]`) reduces actual write frequency; verify all rollover cases preserve this.
+- **batteryMultiplier calibration**: The live calibration path averages a single EMA reading at boot before the display warm-up completes. A more robust approach would average several readings with a short real delay.
+- **Speed dual-read removed**: The original code read `ADC_Read_avg(15)` twice per tick (`currentSpeedVoltage` and `speedVoltage`). The second read was dead and is removed. The EMA accumulator now advances only once per speed tick, which is correct.
 
 ---
 
 ## Build
 
-Compiler: XC8 or CMS toolchain for PIC16F target.  
-Clock: 16MHz internal oscillator (`OSCCON = 0x71`).  
-No external dependencies beyond `cms.h` (vendor HAL).
+| Parameter | Value |
+|-----------|-------|
+| Compiler | CMS / PICC-compatible C compiler for PIC16F |
+| Header | `cms.h` (vendor MCU header) |
+| Clock | 16 MHz internal oscillator (`OSCCON = 0x71`) |
+| Timer1 prescaler | 1:8, reload 0x05FF, period ~32 ms |
+| ADC reference | Internal 2.4 V LDO (`ADCON1 |= 0b100`) |
+| ADC resolution | 12-bit (left-justified, `ADRESH<<4 | ADRESL>>4`) |
+| Float usage | None (all arithmetic is integer after v2.1.4 fixes) |
+| Dependencies | None beyond `cms.h` |
+
+To build, open the project in the vendor IDE, ensure `cityLifeNew Lithium v2.1.4.c` is the sole source file, select the correct PIC16F device, and compile. No external libraries are required.
