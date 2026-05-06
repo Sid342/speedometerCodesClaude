@@ -53,31 +53,32 @@ volatile unsigned long int eeprom_distance    = 0;
 volatile unsigned long int distance_kilometers = 0;
 volatile unsigned long int distance_mm         = 0;   // accumulator; 100000 units = 1 km
 volatile unsigned long int trip_distance       = 0;
-volatile char distance_shown = 0;
+volatile unsigned char distance_shown = 0;
 
 volatile int currentBattery          = 0;
 volatile int currentBatteryThreshold = 0;
 volatile int currentBatteryInstant   = 0;
 
-volatile char initialBatteryLevel = 4;
-volatile char currentBatteryLevel = 4;
-volatile char batteryLevel        = 4;
+volatile unsigned char initialBatteryLevel = 4;
+volatile unsigned char currentBatteryLevel = 4;
+volatile unsigned char batteryLevel        = 4;
 
 volatile int initialSpeed = 0;
 volatile int currentSpeed = 0;
 
-volatile int currentSpeedDisplay = 0;
+// AUDIT-FIX: timer1Count compared to values up to 40; safer as unsigned.
+// AUDIT-FIX: indicator counts compared to 150 — exceeds signed-char range (-128..127);
+//            on a compiler defaulting to signed char this would never match → no blink.
+volatile unsigned char timer1Count              = 0;
+volatile unsigned char timer1IndicatorCountLeft  = 0;
+volatile unsigned char timer1IndicatorCountRight = 0;
 
-volatile char timer1Count              = 0;
-volatile char timer1IndicatorCountLeft  = 0;
-volatile char timer1IndicatorCountRight = 0;
-
-volatile char leftIndicatorFlag  = 0;
-volatile char rightIndicatorFlag = 0;
+volatile unsigned char leftIndicatorFlag  = 0;
+volatile unsigned char rightIndicatorFlag = 0;
 
 volatile int displayVoltage  = 0;
-volatile unsigned long long int distanceBatteryDisplay = 0;
-volatile char numberLength        = 0;
+volatile unsigned long int distanceBatteryDisplay = 0;  // 5-digit display value, fits in 32-bit
+volatile unsigned char numberLength        = 0;
 
 static unsigned int emaSpeedRaw    = 0;
 static unsigned int emaBatteryRaw  = 0;
@@ -118,7 +119,10 @@ void latchBytes() {
 
 // ---- 7-segment encoding ----
 
-unsigned char display_number(char num) {
+// AUDIT-FIX: param is unsigned to avoid signed-char promotion issues when callers
+// pass intermediate results (e.g. distanceBatteryDisplay / 10000 % 10). All cases
+// are 0..9 so the cast is benign, but the contract is now explicit.
+unsigned char display_number(unsigned char num) {
     unsigned char displayBinaryNum = 0;
     switch (num) {
         case 0: displayBinaryNum = 0b1111110; break;
@@ -265,7 +269,9 @@ void bitsCalculation6() {
     finalBit = finalBit << 1;
     if (batteryLevel == 0) finalBit = finalBit | 1;
     // battery level bars (0–4)
-    volatile int temp = 0;
+    // AUDIT-FIX: dropped `volatile` from local — function-local has no concurrent writer
+    // (this code runs inside the ISR), so volatile only inhibits register allocation.
+    unsigned char temp = 0;
     if      (batteryLevel == 4) temp = 0b1111;
     else if (batteryLevel == 3) temp = 0b111;
     else if (batteryLevel == 2) temp = 0b11;
@@ -392,8 +398,10 @@ unsigned long int eeprom_distance_read() {
 
 int eeprom_distance_write(unsigned long int distance_write_value, unsigned long int distance_initial_value) {
     // FIX-5 (param type): was long long int — 64-bit waste on PIC
-    volatile int distanceTravelled[3] = {0};
-    volatile int initialDistance[3]   = {0};
+    // AUDIT-FIX: dropped `volatile` on locals — they are not shared with the ISR;
+    // volatile only forces memory traffic and inhibits common-subexpression elimination.
+    int distanceTravelled[3] = {0};
+    int initialDistance[3]   = {0};
     int timeout = 0;
     int mainFlag = 1;
     int flag[3] = {1, 1, 1};  // FIX-4: was {0} — unchanged bytes left flags at 0 (false failure)
@@ -458,9 +466,11 @@ void currentSpeedDistanceCalculations() {
     initialSpeed = currentSpeed;
 }
 
+// AUDIT-FIX: speedDisplay() body removed — currentSpeedDisplay was never read by any
+// other function. The display bits read currentSpeed directly. Keep the function as a
+// no-op so the ISR scheduler entry (case 15) remains a valid call site for future
+// re-introduction without disturbing timing slots.
 void speedDisplay() {
-    // FIX-11: Removed 8-call gate (1.92s lag). Average every call.
-    currentSpeedDisplay = (currentSpeedDisplay + currentSpeed) / 2;
 }
 
 // ---- Battery ----
@@ -566,13 +576,22 @@ void handleStandstillLogic() {
 }
 
 void handleFirstAndSecondFlags() {
+    // AUDIT-FIX: bounded increment. Previous unconditional `+= 1` would wrap a
+    // `char` counter (signed: 127→-128 → odometer re-shown; unsigned: 255→0)
+    // after long uptime, falsely re-entering the boot odometer phase.
     if (distance_shown < 19) {
         numberLength           = 1;
         distanceBatteryDisplay = eeprom_distance;
         distance_shown        += 1;
     } else {
+        // saturate so the counter never wraps; once past the boot phase, stay there
+        if (distance_shown != 19) distance_shown = 19;
         numberLength           = 0;
-        distanceBatteryDisplay = (currentBattery / 10) * 1000 + trip_distance;
+        // AUDIT-FIX: force unsigned-long arithmetic. With 16-bit `int` on PIC,
+        // (currentBattery/10)*1000 overflows once currentBattery ≥ 660 (66 * 1000 > 65535).
+        // Production batteries can read up to ~70V → unsigned-long math is required.
+        distanceBatteryDisplay = (unsigned long)(currentBattery / 10) * 1000UL
+                               + (unsigned long)trip_distance;
     }
 }
 
@@ -586,12 +605,16 @@ void distanceVoltageAlternatorFunction() {
 }
 
 // FIX-5: renamed distanceWriteCalculations → distanceRolloverCheck; removed double-add
+// AUDIT-FIX: previous code overwrote `distance_kilometers` with the per-tick quotient
+// then added the (possibly-stale) `eeprom_distance`. If two rollovers occurred between
+// main-loop services, the first km was lost. Accumulate to `distance_kilometers`
+// directly so the running total is preserved regardless of EEPROM service latency.
 void distanceRolloverCheck() {
-    if (distance_mm > 100000) {
-        distance_kilometers  = distance_mm / 100000;
-        distance_mm         %= 100000;
-        trip_distance        = (trip_distance + distance_kilometers) % 100;
-        distance_kilometers += eeprom_distance;
+    if (distance_mm >= 100000) {
+        unsigned long int km_increment = distance_mm / 100000;
+        distance_mm                   %= 100000;
+        trip_distance                  = (trip_distance + km_increment) % 100;
+        distance_kilometers           += km_increment;
         // FIX-6: defer EEPROM write out of ISR
         pendingDistanceWrite = 1;
         // FIX-5: removed redundant distance_mm += ... that caused double-add
@@ -718,13 +741,30 @@ void main() {
     // FIX-6: Main loop handles deferred EEPROM writes (never write inside ISR)
     while (1) {
         if (pendingDistanceWrite) {
+            // AUDIT-FIX: snapshot the multi-byte odometer under a brief GIE-off so the
+            // ISR cannot tear the value mid-read (32-bit, multiple 8-bit accesses on PIC).
+            unsigned long int snapshot_km;
+            unsigned long int snapshot_eeprom;
+            GIE = 0;
             pendingDistanceWrite = 0;
-            eeprom_distance_write(distance_kilometers, eeprom_distance);
-            eeprom_distance = distance_kilometers;
+            snapshot_km     = distance_kilometers;
+            snapshot_eeprom = eeprom_distance;
+            GIE = 1;
+            eeprom_distance_write(snapshot_km, snapshot_eeprom);
+            // AUDIT-FIX: write back under GIE-off to keep eeprom_distance consistent
+            // with what was just persisted. Without the guard, a rollover ISR firing
+            // between Memory_Write completion and this assignment can be lost.
+            GIE = 0;
+            eeprom_distance = snapshot_km;
+            GIE = 1;
         }
         if (pendingStandstillWrite) {
+            unsigned char standstill_snapshot;
+            GIE = 0;
             pendingStandstillWrite = 0;
-            Memory_Write(eepromAddress + memoryAddressInitial, pendingStandstillValue);
+            standstill_snapshot    = pendingStandstillValue;
+            GIE = 1;
+            Memory_Write(eepromAddress + memoryAddressInitial, standstill_snapshot);
         }
     }
 }
