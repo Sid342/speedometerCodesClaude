@@ -752,26 +752,30 @@ void batteryDisplay()
 
     int BATTERY_THRESHOLDS[4];
 
-        if(batteryLevelLimit==60){ 
+        // Threshold table is selected from the boot-time `batteryLevelLimit`
+        // (set once in initialize() and clamped to {48,60,72}). Earlier
+        // revisions re-derived the 48/72 split from `currentBatteryInstant`
+        // every tick, which meant a deeply-discharged 72 V pack reading
+        // < 550 would silently flip into the 48 V threshold table and
+        // jump back up to "full" bars. The pack class is a hardware
+        // attribute, not a per-sample inference.
+        if(batteryLevelLimit==60){
             BATTERY_THRESHOLDS[0] = 605;
             BATTERY_THRESHOLDS[1] = 585;
             BATTERY_THRESHOLDS[2] = 555;
             BATTERY_THRESHOLDS[3] = 525;
         }
-        else{
-            if(currentBatteryInstant<550){
-                BATTERY_THRESHOLDS[0] = 485;
-                BATTERY_THRESHOLDS[1] = 465;
-                BATTERY_THRESHOLDS[2] = 445;
-                BATTERY_THRESHOLDS[3] = 425;
-            }
-            else{
-                BATTERY_THRESHOLDS[0] = 725;
-                BATTERY_THRESHOLDS[1] = 696;
-                BATTERY_THRESHOLDS[2] = 665;
-                BATTERY_THRESHOLDS[3] = 636;
-            }
-            
+        else if(batteryLevelLimit==48){
+            BATTERY_THRESHOLDS[0] = 485;
+            BATTERY_THRESHOLDS[1] = 465;
+            BATTERY_THRESHOLDS[2] = 445;
+            BATTERY_THRESHOLDS[3] = 425;
+        }
+        else { // 72 V pack (default)
+            BATTERY_THRESHOLDS[0] = 725;
+            BATTERY_THRESHOLDS[1] = 696;
+            BATTERY_THRESHOLDS[2] = 665;
+            BATTERY_THRESHOLDS[3] = 636;
         }
     
         
