@@ -19,17 +19,16 @@
 #define distanceMultiplier  46 // For converting speed to distance
 #define adc_multiplier 0.0005855   // ADC conversion factor (2.5V ref, 12-bit left justified → 8-bit value)
 #define EMA_ALPHA 0.5              // Weight for exponential moving average (EMA)
-#define batterySamplingDelay 10
 
 
-unsigned char frameBuffer[12]; // Buffer for received data frame
-unsigned char frameCopy[12];  // This will be used for safe processing
-unsigned char lastRB5 = 0, nowRB5 = 0;
-unsigned int lastTick = 0;
+unsigned char frameBuffer[12]; // Buffer for received data frame; written and read only from main-loop edge decoder
+unsigned char frameCopy[12];  // Snapshot of frameBuffer taken with GIE disabled; used by processFaultData
+volatile unsigned char lastRB5 = 0;     // Last sampled RB5 level — written and read inside RBIF
+unsigned int lastTick = 0;              // Decoder phase reference (main loop only)
 
 
-volatile unsigned int tickCount = 0,deltaCount = 0;  // increments every 600 µs
-volatile unsigned char bitPos = 0, bitIndex  = 0;  // increments every 600 µs
+volatile unsigned int tickCount = 0;    // Increments every Timer1 tick; sampled and reset in RBIF
+volatile unsigned char bitPos = 0, bitIndex  = 0;  // Decoder phase counters
 
 unsigned int tempBytes = 0;
 unsigned char byte_position = 0,charLength = 0; // Position in the frame buffer for the next byte
@@ -46,19 +45,18 @@ volatile unsigned int batteryLowCount = 0; // Battery low count for display
 volatile unsigned char batteryLowFlag = 0; // Battery low count for display
 unsigned char batteryLevelLimit = 0;
 
-int currentSpeedDisplay = 0, tempCurrentSpeed = 0;
-char timerCountSpeed = 0;
+int currentSpeedDisplay = 0;
 
 
 // Timer/Indicator counters (used in Timer1 ISR)
-volatile unsigned char bitsTimer = 0, bitsTimer2 = 0;         // For scheduling display update (cycles 1..6)
+volatile unsigned char bitsTimer = 0;         // For scheduling display update (cycles 1..6)
 volatile int timer1Count = 0;                 // General counter for deferred functions
 
 volatile unsigned int currentBatteryInstant = 0,emaBattery = 0;       // Processed battery voltage (scaled)
 static unsigned int warmUpCounter = 0;            // Warm-up counter (ignore first few ADC reads)
 static int upTimer = 0, downTimer = 0, upResetCounter = 0, downResetCounter = 0;
 
-volatile unsigned char isParking = 0,reverse = 0,motor = 0, throttle = 0,cruise = 0,controller = 0,gear = 0,brake = 0,readData = 0;
+volatile unsigned char isParking = 0,reverse = 0,motor = 0, throttle = 0,cruise = 0,controller = 0,gear = 0,brake = 0;
 
 unsigned char resetDistance = 0,resetDistanceCount = 0;
 
@@ -70,7 +68,8 @@ unsigned long int eeprom_distance = 0, distance_kilometers = 0, distance_meters 
 int batteryMultiplier = 385;   // Constant for battery ADC scaling
 char isSecond = 0;             // Standstill/second counter flag
 
-unsigned char speed1stDigit = 0,speed2ndDigit = 0,distance1stDigit = 0,distance2ndDigit = 0,distance3rdDigit = 0,distance4thDigit = 0, distance5thDigit = 0; // 1st digit of speed
+// Digit registers — read from inside the Timer1 ISR via bitsCalculationN, written by main-loop tasks
+volatile unsigned char speed1stDigit = 0,speed2ndDigit = 0,distance1stDigit = 0,distance2ndDigit = 0,distance3rdDigit = 0,distance4thDigit = 0, distance5thDigit = 0;
 
 
 static inline void latchBytes(void) {  // Latch data into LED driver
@@ -78,7 +77,7 @@ static inline void latchBytes(void) {  // Latch data into LED driver
 }
 
 void writeBytes(unsigned int bitFinal) {  // Shift out 16 bits to LED driver
-    unsigned char counter, shiftVal;
+    unsigned char counter;
     for (counter = 0; counter < 16; counter++) {
         RA1 = bitFinal & 0x01;
         RA2 = 1;
@@ -389,7 +388,7 @@ void bitsCalculation6(){
         }
     }
 
-    volatile int temp = 0;
+    unsigned char temp = 0;
     //battery levels -- 4 bits
     if(batteryLevel == 4){
         temp = 0b1111;
@@ -597,11 +596,10 @@ long int ADC_Read(unsigned char channel) {
 
 long int ADC_Read_avg (unsigned char channel)
 {
-    long long int adc_value = 0;
-    adc_value = ADC_Read(channel);
-    for (int i = 0; i<2;i++)
-    {
-        adc_value = (EMA_ALPHA*ADC_Read(channel)+((1 - EMA_ALPHA))*adc_value);
+    // α = 0.5 EMA, expressed as a 1-bit shift to avoid pulling the float library in
+    long int adc_value = ADC_Read(channel);
+    for (int i = 0; i < 2; i++) {
+        adc_value = (ADC_Read(channel) + adc_value) >> 1;
     }
     return adc_value;
 }
@@ -646,8 +644,8 @@ unsigned long int eeprom_distance_read(void) {
     return d3 * 10000UL + d2 * 100 + d1;                // Combine into total distance
 }
 
-int eeprom_distance_write(long long int distance_write_value, long long int distance_initial_value) {
-    volatile int distanceTravelled[3] = {0}, initialDistance[3] = {0};
+int eeprom_distance_write(unsigned long distance_write_value, unsigned long distance_initial_value) {
+    int distanceTravelled[3] = {0}, initialDistance[3] = {0};
     int timeout, mainFlag = 1, flag[3] = {0};
     // Extract three 2-digit groups from both new and current distance values.
     for (int i = 0; i < 3; i++) {
@@ -671,33 +669,26 @@ int eeprom_distance_write(long long int distance_write_value, long long int dist
     return mainFlag;
 }
 
+// Battery threshold tables: row 0 = 60V (RB2 low), row 1 = 48V (RB2 high, low reading),
+// row 2 = 72V (RB2 high, high reading). Columns are L4/L3/L2/L1 ADC counts.
+static const unsigned int BATTERY_TABLE[3][4] = {
+    {605, 585, 555, 525},   // 60V
+    {485, 465, 445, 425},   // 48V
+    {725, 696, 665, 636}    //  72V
+};
+
 void batteryDisplay()
 {
     currentBatteryInstant = adc_multiplier * batteryMultiplier * ADC_Read_avg(9);
 
-    int BATTERY_THRESHOLDS[4];
-
-        if(RB2==0){ 
-            BATTERY_THRESHOLDS[0] = 605;
-            BATTERY_THRESHOLDS[1] = 585;
-            BATTERY_THRESHOLDS[2] = 555;
-            BATTERY_THRESHOLDS[3] = 525;
-        }
-        else{
-            if(currentBatteryInstant<550){
-                BATTERY_THRESHOLDS[0] = 485;
-                BATTERY_THRESHOLDS[1] = 465;
-                BATTERY_THRESHOLDS[2] = 445;
-                BATTERY_THRESHOLDS[3] = 425;
-            }
-            else{
-                BATTERY_THRESHOLDS[0] = 725;
-                BATTERY_THRESHOLDS[1] = 696;
-                BATTERY_THRESHOLDS[2] = 665;
-                BATTERY_THRESHOLDS[3] = 636;
-            }
-            
-        }
+    const unsigned int *BATTERY_THRESHOLDS;
+    if (RB2 == 0) {
+        BATTERY_THRESHOLDS = BATTERY_TABLE[0];
+    } else if (currentBatteryInstant < 550) {
+        BATTERY_THRESHOLDS = BATTERY_TABLE[1];
+    } else {
+        BATTERY_THRESHOLDS = BATTERY_TABLE[2];
+    }
     
         
         
@@ -719,7 +710,7 @@ void batteryDisplay()
         }
     } 
     else {
-        emaBattery = EMA_ALPHA * currentBatteryInstant + (1 - EMA_ALPHA) * emaBattery;
+        emaBattery = (currentBatteryInstant + emaBattery) >> 1;   // α = 0.5 fixed-point EMA
         int increaseThreshold = -1;  // The reading required to eventually increase one level
         int decreaseThreshold = -1;  // The reading required to hold (or eventually decrease) the current level
 
@@ -846,17 +837,13 @@ void distanceWriteCalculations(void) {
     if (distance_meters > 100000) {                           // Check if we have accumulated > 1 km (scaled value)
         unsigned long int km = distance_meters / 100000;      // Compute full kilometers
         distance_meters %= 100000;                            // Keep only the remaining meters
-        
+
         // Update trip distance (using modulo 100, as per original logic)
-        trip_distance = (trip_distance + km) % 100;           
+        trip_distance = (trip_distance + km) % 100;
 
         // Update stored kilometers by adding the new kilometers to the EEPROM-stored value
-        distance_kilometers = eeprom_distance + km;           
+        distance_kilometers = eeprom_distance + km;
         eeprom_distance_write(distance_kilometers, eeprom_distance); // Write updated kilometers to EEPROM
-        
-        // Increase the remaining distance with the new distance covered.
-        // The factor 13.9 converts the sum of speeds into a distance increment (m/s conversion scaling).
-        distance_meters += (unsigned long int)(distanceMultiplier * (currentSpeed));
     }
 }
   
@@ -933,16 +920,12 @@ void interrupt isr (){
             batteryLowFlag  = 0;
         }
 		
-        // readData = 0;
-        // if (readData)
-        {
-            if (++timer1Count >= 5000) timer1Count = 0;
-            switch (timer1Count) {
-                case   10: flag_batteryDisplay       = 1; break;
-                case  800: flag_distanceWrite        = 1; break;
-                case 2000: flag_distanceVoltageAlt   = 1; break;
-                case 3500: flag_currentSpeedDistance = 1; break;
-            }
+        if (++timer1Count >= 5000) timer1Count = 0;
+        switch (timer1Count) {
+            case   10: flag_batteryDisplay       = 1; break;
+            case  800: flag_distanceWrite        = 1; break;
+            case 2000: flag_distanceVoltageAlt   = 1; break;
+            case 3500: flag_currentSpeedDistance = 1; break;
         }
         
         bitsTimer++;
@@ -1119,7 +1102,6 @@ void main(void) {
                                 for (int i = 0; i < 12; ++i) frameCopy[i] = frameBuffer[i];
                                 GIE = 1;  // re-enable interrupts
                                 flag_processFaultData = 1;
-                                readData              = 1;
                             }
 
                             syncDetected = 0;
@@ -1142,9 +1124,9 @@ void main(void) {
         }
         if (flag_currentSpeedDistance) {
                 eeprom_distance = eeprom_distance_read(); // Read distance from EEPROM
-                distance_meters += distanceMultiplier * (currentSpeed); // Update distance with current speed
+                distance_meters += (unsigned long)distanceMultiplier * (unsigned long)currentSpeed; // Update distance with current speed
                 flag_currentSpeedDistance = 0; // Clear flag once processed
-            } 
+            }
         if(!syncDetected){
              if (flag_batteryDisplay) {
                 batteryDisplay();           // Process battery voltage and update level indicators
