@@ -20,30 +20,32 @@
 #define batteryMultiplierAddress 5
 # define batterySamplingDelayMoving 10 // 1200 // taking an average for these many times before changing the battery level
 # define batterySamplingDelayStill  10 //25 // taking an average for these many times before changing the battery level
-# define distanceMultiplier  0.173 // using this to multiply with the speed for distance calculations
 # define speedMultiplier 350 // ratio of resistances
-# define adc_multiplier 0.0005855 //0.009765; // converting the value read in the ADC to the actual value read at the controller (2.5V reference and converting it into 8 bits)
-// 2.5/2^8
-# define adc_multiplier_speed 0.0006103 //0.009765; // converting the value read in the ADC to the actual value read at the controller (2.5V reference and converting it into 8 bits)
-// 2.5/2^8
-# define maxSpeedMultiplier 0.148  //0.166
-# define maxSpeed 40  // 35
-// For Yatri, max speed is 30km/hr. Between 30V and 240V, the speed rises to 30km/hr. 
-//30/210 = 0.142
-//35/210 = 0.166 -- City Life
+# define maxSpeed 40  // max speed for Yatri
 # define speedVoltageThreshold 10
 
-#define HYSTERESIS_BUFFER 4 // min threshold that a voltage needs to rise to increase the battery level 
-                            // i.e. if the threshold for battery is 50V, and at 49.9V we have three bars, we will have the next bar not at 50.1 but at 50.6V                      
-#define EMA_ALPHA 0.2 // using this value for exponential mopving average in battery and ADC_reads
+#define HYSTERESIS_BUFFER 4 // min threshold that a voltage needs to rise to increase the battery level
+#define ADC_ALPHA_FP 26  // fixed-point EMA alpha (~0.1 of 256)
+#define BATTERY_MULT_MIN 300
+#define BATTERY_MULT_MAX 554
 
 // Define warm-up period (in number of samples)
 #define WARM_UP_PERIOD 5
-# define batteryDecreaseVoltageValue 1
-#define DELAY_THRESHOLD 5
 
 int batteryMultiplier = 380;
-int bitsTimer = 0;
+volatile int bitsTimer = 0;
+
+// Battery type latched once at boot: index = (rb2 ? 0 : 2) + (rb6 ? 0 : 1)
+// 0: 48V Lithium, 1: 48V Lead Acid, 2: 60V Lithium, 3: 60V Lead Acid
+static unsigned char batteryTypeIndex = 0;
+
+// ADC thresholds [type][level] (after -2 offset already applied)
+static const unsigned int BATTERY_TABLE[4][4] = {
+    {510, 503, 493, 478},  // 48V Lithium
+    {461, 441, 421, 411},  // 48V Lead Acid
+    {630, 623, 613, 598},  // 60V Lithium
+    {583, 563, 543, 533}   // 60V Lead Acid
+};
 
 
 // Battery sampling delay of atlease 30 seconds (20 times) for a smoother and less irritating shift
@@ -53,41 +55,39 @@ int bitsTimer = 0;
 int batterySampling = 0;
 
 //Having an input which makes it easier to test by switching the voltage and distance quickly the first time
-char isFirst = 1;
-char isSecond = 0;
+volatile unsigned char isFirst = 1;
+volatile unsigned char isSecond = 0;
 
 //Distance Variables
-unsigned long int eeprom_distance=0; // storing the values that have been saved in the EEPROM of the controller
-unsigned long int distance_kilometers=0; // storing the total distance travelled (the total distance before saving in the EEPROM)
-unsigned long int distance_meters = 0;
+volatile unsigned long int eeprom_distance=0; // storing the values that have been saved in the EEPROM of the controller
+volatile unsigned long int distance_kilometers=0; // storing the total distance travelled (the total distance before saving in the EEPROM)
+volatile unsigned long int distance_meters = 0;
+
+// Deferred-write flags (set in ISR-dispatched fns, consumed in main())
+volatile unsigned char pendingDistanceWrite = 0;
+volatile unsigned char pendingStandstillWrite = 0;
 
 //Battery Variables
-//int initialBattery=0; // storing the initial battery (need it so that we do not suddenly drop the battery level)
 int currentBattery = 0;
 int currentBatteryThreshold = 0;
 int currentBatteryInstant = 0;
 
-//int batteryMultiplier = 364;
-
 // Battery Display Variables
 char initialBatteryLevel = 4;
 char currentBatteryLevel = 4;
-char batteryLevel = 4;
-// Static variable to store the maximum battery level when not moving
+volatile char batteryLevel = 4;
 
 // Speed Variables
 int initialSpeed = 0;
 int initialSpeedVoltage = 0;
-int speedVoltage = 0;  // using this to check for any load on the battery
-int currentSpeed = 0;
+volatile int currentSpeed = 0;
 
 // Speed Display Variables
-char timerCountSpeed = 0;
 int currentSpeedDisplay = 0;
 int tempCurrentSpeed = 0;
 
 // Timer Delay Variables
-char timer1Count = 0;  // for the basic funtions 
+volatile char timer1Count = 0;  // for the basic functions
 char timer1IndicatorCountLeft = 0; // for the indicators
 char timer1IndicatorCountRight = 0; // for the indicators
 
@@ -98,8 +98,6 @@ char rightIndicatorFlag = 0; // right indicator flag
 // Battery Level Flag
 char batteryLevelFlag = 0;
 char batteryLevelFlag2 = 0;
-char batteryDecreaseVoltageFlag = batteryDecreaseVoltageValue;
-// Using this to decrease a large sudden battery decrease  
 
 // Voltage - Distance Flag
 int displayVoltage = 0;
@@ -114,10 +112,7 @@ int displayBatteryValue = 0;
 
 // Declare variables for warm-up and EMA
 static int warmUpCounter = 0;
-// static int emaBatteryStill = 0;
-// static int emaBatteryMoving = 0;
-static int emaBattery = 0;
-static int delayCounter = DELAY_THRESHOLD;
+static volatile int emaBattery = 0;
 
 int calculate_abs(int value){
     return (value < 0) ? -value : value;
@@ -454,7 +449,7 @@ void timer1_Initialize()
 	TMR1H = 0x5;
 	TMR1IF = 0; //Clear the interrupt flag bit
 	TMR1IE = 1; //Allow Timer1 interrupt	
-	T1CON = 0b00000001;  //0b00110001; //Turn on Timer1, use the internal clock source Fosc, and the prescaler ratio is 1:8
+	T1CON = 0b00110001;  // Turn on Timer1, internal clock source Fosc, prescaler ratio 1:8
     INTCON = 0xE0; //Allow all unmasked interrupts and peripheral interrupts and timer0 interrupt 
     //------------------------------------------	
 
@@ -487,14 +482,14 @@ long int  ADC_Read(unsigned char channel)
 	GODONE = 1; //Start conversion 
 
     // this block has been copied directly from ADC demo code. 
-    volatile unsigned char i = 0; 
-    while(GODONE) 
-	{ 
+    volatile unsigned char i = 0;
+    while(GODONE)
+	{
 		asm("nop");
-		asm("nop"); 
-		if((--i) == 0) //ad waits for a limited time to prevent an infinite loop, but it must be considered that the conversion time cannot be longer than this time 
-			return; 
-	} 
+		asm("nop");
+		if((--i) == 0) //ad waits for a limited time to prevent an infinite loop
+			return 0;
+	}
     // till here 
 
     data = (unsigned int)(ADRESH<<4); 
@@ -535,7 +530,7 @@ unsigned char Memory_Write(unsigned int Addr, unsigned char Value)
 	EEDAT= Value; //Add the data to be written to the EEPROM data register
 	EECON1 = 0;
 	EEPGD = 0; //Access the EEPROM memory (if the bit is 0, we use program memory but we cannot write in program memory)
-	EECON1 | = 0x10; //The programming time is 2.5ms, the time is not fixed and accurate, and can be customized by the user
+	EECON1 |= 0x10; //The programming time is 2.5ms, the time is not fixed and accurate, and can be customized by the user
 	asm("clrwdt");
 
 	
@@ -588,17 +583,20 @@ unsigned long int eeprom_distance_read(){
         return 0;
 	}
 
-	totalDistance = distanceTravelled3*10000 + distanceTravelled2*100 + distanceTravelled1*1; // combining all the bits
+	totalDistance = (unsigned long)distanceTravelled3 * 10000UL
+	                + (unsigned long)distanceTravelled2 * 100UL
+	                + (unsigned long)distanceTravelled1; // combining all the bits
     return totalDistance;
 }
 
-int eeprom_distance_write(long long int distance_write_value, long long int distance_initial_value)
+int eeprom_distance_write(unsigned long distance_write_value, unsigned long distance_initial_value)
 {
     volatile int distanceTravelled[3] = {0};
     volatile int initialDistance[3] = {0};
     int timeout = 0;
     int mainFlag = 1;
-    int flag[3] = {0};
+    // Init flags to 1 (success): a byte that doesn't need rewriting is already "done".
+    int flag[3] = {1, 1, 1};
 
     // Extract distance travelled values
     for (int i = 0; i < 3; i++) {
@@ -611,6 +609,7 @@ int eeprom_distance_write(long long int distance_write_value, long long int dist
     // Write to memory and handle timeouts
     for (int i = 0; i < 3; i++) {
         if (distanceTravelled[i] != initialDistance[i]) {
+            flag[i] = 0;  // clear before each attempt
             timeout = 0;
             while (flag[i] != 1 && timeout <= 10) {
                 flag[i] = Memory_Write(eepromAddress + i, distanceTravelled[i]);
@@ -629,124 +628,79 @@ int eeprom_distance_write(long long int distance_write_value, long long int dist
     return mainFlag;
 }
 
-int voltageStepFunction(int adc_speed)
-{
-    int step = 5;          // The step size is 5
-    int min_adc = 25;      // Minimum adc_speed value to have a non-zero voltage
-    int max_adc = 240;     // Maximum adc_speed value for the step range
-
-    if (adc_speed < min_adc) {
-        return 0; // If adc_speed is below the minimum threshold, return 0
-    } else if (adc_speed > max_adc) {
-        return max_adc; // If adc_speed is above the maximum threshold, return the maximum threshold
-    } else {
-        int steps = (adc_speed - min_adc) / step; // Calculate the number of steps
-        return min_adc + steps * step; // Calculate and return the corresponding speedVoltage
-    }
-}
-
 long int ADC_Read_avg (unsigned char channel)
 {
-    long long int adc_value = 0;
-    adc_value = ADC_Read(channel);
-    for (int i = 0; i<2;i++)
+    // Fixed-point EMA: acc = (26 * raw + 230 * acc) >> 8  (alpha ~0.1)
+    long int acc = ADC_Read(channel);
+    for (int i = 0; i < 2; i++)
     {
-        adc_value = (EMA_ALPHA*ADC_Read(channel)+((1 - EMA_ALPHA))*adc_value);
+        long int raw = ADC_Read(channel);
+        acc = (ADC_ALPHA_FP * raw + (256 - ADC_ALPHA_FP) * acc) >> 8;
     }
-    return adc_value;
+    return acc;
 }
 
 void currentSpeedDistanceCalculations()
 {
-    int currentSpeedVoltage;
-    // Read and calculate the current speed voltage
-    currentSpeedVoltage = ADC_Read_avg(15);
-    speedVoltage = ADC_Read_avg(15);
-    currentSpeedVoltage = adc_multiplier_speed * speedMultiplier * currentSpeedVoltage;
+    long int currentSpeedVoltage;
+    // Read raw smoothed ADC and scale to voltage units (integer math).
+    // Original float chain: adc_multiplier_speed (0.0006103) * speedMultiplier (350) * raw
+    //                    ~= raw * 21361 / 100000.
+    long int raw = ADC_Read_avg(15);
+    currentSpeedVoltage = (raw * 21361L) / 100000L;
     eeprom_distance = distance_kilometers;
 
-    // Adjust the current speed voltage if the difference is less than 7
-    currentSpeedVoltage = (calculate_abs(currentSpeedVoltage - initialSpeedVoltage) >= 7) ? voltageStepFunction(currentSpeedVoltage) : initialSpeedVoltage;
-    initialSpeedVoltage = currentSpeedVoltage;
+    // Hysteresis: only update if the new reading differs by 7 or more counts.
+    if (calculate_abs((int)(currentSpeedVoltage - initialSpeedVoltage)) < 7) {
+        currentSpeedVoltage = initialSpeedVoltage;
+    }
+    initialSpeedVoltage = (int)currentSpeedVoltage;
 
+    // Continuous integer mapping: 30..240 -> 0..maxSpeed (40 km/hr)
+    // currentSpeed = (v - 30) * 40 / 210
+    if (currentSpeedVoltage >= 240) {
+        currentSpeed = maxSpeed;
+    } else if (currentSpeedVoltage > 30) {
+        currentSpeed = (int)(((currentSpeedVoltage - 30) * (long)maxSpeed) / 210);
+        if (currentSpeed > maxSpeed) currentSpeed = maxSpeed;
+    } else {
+        currentSpeed = 0;
+    }
 
-    // Calculate the current speed based on the voltage
-    currentSpeed = (currentSpeedVoltage >= 300) ? maxSpeed : (currentSpeedVoltage > 30) ? (currentSpeedVoltage - 30) * maxSpeedMultiplier : 0;
-
-    // Distance calculations
-    distance_meters += distanceMultiplier * (currentSpeed + initialSpeed) * 13.9; // -- (500/18)/2 = 13.9 
-    // converting speed in km/hrs to m/s
+    // Distance accumulator (integer): distance_meters += (cs + is) * 21545 / 10000
+    // 21545 = 0.173 (distanceMultiplier) * 13.9 (km/hr -> m/s factor /2 for trapezoid) * 1000 * 100 / 10
+    distance_meters += ((unsigned long)(currentSpeed + initialSpeed) * 21545UL) / 10000UL;
     initialSpeed = currentSpeed;
 }
 
 void speedDisplay()
 {
-    tempCurrentSpeed = (((0.4)*tempCurrentSpeed) + (0.6*currentSpeed));
-    timerCountSpeed +=1;
-    if (timerCountSpeed==8)
-    {
-        timerCountSpeed = 0;
-        currentSpeedDisplay = tempCurrentSpeed;
-    }
+    // Fixed-point EMA: 0.4*temp + 0.6*current  ->  (4*temp + 6*current) / 10
+    tempCurrentSpeed = (4 * tempCurrentSpeed + 6 * currentSpeed) / 10;
+    currentSpeedDisplay = tempCurrentSpeed;  // update every call (no 8-call gate lag)
 }
 
 void batteryMapping(int voltageType, int isMovingBin)
 {
-    // int offset = (voltageType == 60) ? 125 : 0; // Offset for 60V calculations
-    int offset = 2; // Offset for battery Level Corrections
-    int baseThreshold[4];
-
-    // Calculate thresholds with common offset and moving adjustments
-    if(RB6==0){
-        if(voltageType == 60){
-            baseThreshold[0] = 632;
-            baseThreshold[1] = 625;
-            baseThreshold[2] = 615;
-            baseThreshold[3] = 600;
-        }
-        else{
-            baseThreshold[0] = 512;
-            baseThreshold[1] = 505;
-            baseThreshold[2] = 495;
-            baseThreshold[3] = 480;
-        }
-    }
-    else{
-        if(voltageType == 60){
-            baseThreshold[0] = 585;
-            baseThreshold[1] = 565;
-            baseThreshold[2] = 545;
-            baseThreshold[3] = 535;
-        }
-        else{
-            baseThreshold[0] = 463;
-            baseThreshold[1] = 443;
-            baseThreshold[2] = 423;
-            baseThreshold[3] = 413;
-        }
-    }
-    
-    // int threshold[4];
-    
-    for (int i = 0; i < 4; i++) {
-        baseThreshold[i] = baseThreshold[i] - offset;
-    }
+    // Thresholds come from the static const BATTERY_TABLE indexed by
+    // batteryTypeIndex (latched once at boot from RB2 and RB6).
+    const unsigned int *t = BATTERY_TABLE[batteryTypeIndex];
 
     // Map battery level based on thresholds
-    if (currentBatteryThreshold >= baseThreshold[0])
+    if (currentBatteryThreshold >= (int)t[0])
         currentBatteryLevel = 4;
-    else if (currentBatteryThreshold >= baseThreshold[1])
+    else if (currentBatteryThreshold >= (int)t[1])
         currentBatteryLevel = 3;
-    else if (currentBatteryThreshold >= baseThreshold[2])
+    else if (currentBatteryThreshold >= (int)t[2])
         currentBatteryLevel = 2;
-    else if (currentBatteryThreshold >= baseThreshold[3])
+    else if (currentBatteryThreshold >= (int)t[3])
         currentBatteryLevel = 1;
     else
         currentBatteryLevel = 0;
 
     // Apply hysteresis for battery level adjustments
     for (int i = 0; i < 4; i++) {
-        if (currentBatteryThreshold >= baseThreshold[i] + HYSTERESIS_BUFFER) {
+        if (currentBatteryThreshold >= (int)t[i] + HYSTERESIS_BUFFER) {
             currentBatteryLevel = 4 - i;
             break;
         }
@@ -769,45 +723,39 @@ void updateBatteryLevels()
 
 void batteryDisplay()
 {
-    currentBatteryInstant = adc_multiplier * batteryMultiplier * ADC_Read_avg(9);
+    // Battery instantaneous reading: raw * batteryMultiplier * 5855 / 10000000 (was float adc_multiplier 0.0005855)
+    long int rawBattery = ADC_Read_avg(9);
+    currentBatteryInstant = (int)((rawBattery * (long)batteryMultiplier * 5855L) / 10000000L);
 
     if (warmUpCounter < WARM_UP_PERIOD) {
         // Neglect the first WARM_UP_PERIOD readings during warm-up
         warmUpCounter++;
-    } 
+    }
     else if (warmUpCounter == WARM_UP_PERIOD) {
         // Establish baseline after warm-up
         warmUpCounter++;
-        // emaBatteryMoving = currentBatteryInstant;
-        // emaBatteryStill = currentBatteryInstant;
-        emaBattery = currentBatteryInstant;
-        currentBattery = currentBatteryThreshold = emaBattery;
+        emaBattery = rawBattery;  // EMA tracks raw ADC counts (used by batteryMapping)
+        currentBattery = currentBatteryThreshold = currentBatteryInstant;
 
-        // Initial battery level setup based on speed and battery mapping
-        batteryMapping((RB2 ==0) ? 60 : 48, (speedVoltage > speedVoltageThreshold) ? 1 : 0);
+        // Initial battery level setup
+        batteryMapping(0, 0);
 
         initialBatteryLevel = currentBatteryLevel;
         batteryLevel = currentBatteryLevel;
-        currentBattery = emaBattery;  // Use EMA value instead of the instantaneous value
-    } 
+    }
     else {
-        emaBattery = EMA_ALPHA * currentBatteryInstant + (1 - EMA_ALPHA) * emaBattery;
-        if(batterySampling == batterySamplingDelayStill){
+        // Fixed-point EMA: emaBattery = (26*raw + 230*emaBattery) >> 8
+        emaBattery = (ADC_ALPHA_FP * rawBattery + (256 - ADC_ALPHA_FP) * (long)emaBattery) >> 8;
+        if (batterySampling == batterySamplingDelayStill) {
             currentBatteryThreshold = emaBattery;
             batterySampling = 0;
-            batteryMapping((RB2 ==0) ? 60 : 48, 0);
-        
-        updateBatteryLevels();
-        currentBattery = emaBattery;  // Use EMA value instead of the instantaneous value
+            batteryMapping(0, 0);
+
+            updateBatteryLevels();
+            currentBattery = currentBatteryInstant;
         } else {
-            // if (speedVoltage < speedVoltageThreshold) {
-            //     batterySamplingStill++;
-            //     currentBattery = emaBattery;  // Use EMA value instead of the instantaneous value
-            // } else {
-            //     batterySamplingMoving++;
-            // }
             batterySampling++;
-            currentBattery = emaBattery;  // Use EMA value instead of the instantaneous value
+            currentBattery = currentBatteryInstant;
         }
     }
 }
@@ -836,10 +784,11 @@ void handleStandstillLogic()
 {
     if (isSecond == 200)
     {
-        Memory_Write(eepromAddress + memoryAddressInitial, 2);
+        // Defer the EEPROM write to main loop so the ISR-driven display doesn't stall.
+        pendingStandstillWrite = 1;
     }
 
-    isSecond--;
+    if (isSecond > 0) isSecond--;  // unsigned char + guard prevents wrap-around to 255
 
     if (isSecond < 225)
     {
@@ -910,16 +859,14 @@ void distanceVoltageAlternatorFunction()
 
 void distanceWriteCalculations()
 {
-    if (distance_meters > 100000) // Check if distance exceeds 1km
+    if (distance_meters > 100000UL) // Check if distance exceeds 1km
     {
-        distance_kilometers = distance_meters / 100000; // Calculate the number of kilometers
-        distance_meters %= 100000; // Use modulus to get the remaining meters
+        unsigned long km = distance_meters / 100000UL; // whole km accumulated
+        distance_meters %= 100000UL;                   // remainder is the new meters
 
-        distance_kilometers += eeprom_distance; // Add the new kilometers to the stored value
-        eeprom_distance_write(distance_kilometers, eeprom_distance); // Write the updated value to EEPROM
-
-        // Update distance_meters with the new distance covered
-        distance_meters += distanceMultiplier * (currentSpeed + initialSpeed) * 13.9; // Convert speed to m/s and update distance
+        distance_kilometers = eeprom_distance + km;    // add to the stored odometer
+        // Defer the EEPROM write to main loop (Memory_Write would stall the ISR for ~2.5 ms).
+        pendingDistanceWrite = 1;
     }
 }
 
@@ -1025,18 +972,27 @@ void batteryMultiplierCalculation(){
         // Delay using a loop of NOPs (no operation)
         for (int i = 0; i <= 1000; i++) asm("nop");
 
-        float batteryZero = ADC_Read_avg(9) * adc_multiplier;
-        batteryMultiplier = (int)(502 / batteryZero);
+        // Live calibration. Float divide replaced with integer 64-bit divide:
+        //  batteryMultiplier = 502 / (raw * 0.0005855) = 502 * 10000000 / (raw * 5855)
+        long int raw = ADC_Read_avg(9);
+        long long denom = (long long)raw * 5855LL;
+        if (denom > 0) {
+            batteryMultiplier = (int)(5020000000LL / denom);
+        } else {
+            batteryMultiplier = BATTERY_MULT_MIN;
+        }
 
-        // Write adjusted batteryMultiplier to memory
+        // Clamp to safe range before persisting.
+        if (batteryMultiplier < BATTERY_MULT_MIN) batteryMultiplier = BATTERY_MULT_MIN;
+        if (batteryMultiplier > BATTERY_MULT_MAX) batteryMultiplier = BATTERY_MULT_MAX;
+
         Memory_Write(eepromAddress + batteryMultiplierAddress, batteryMultiplier - 300);
-        // Memory_Write(eepromAddress,0);
-        // Memory_Write(eepromAddress+1,0);
-        // Memory_Write(eepromAddress+2,0);
     }
     else
     {
         batteryMultiplier += 300; // Adjust the read batteryMultiplier value
+        if (batteryMultiplier < BATTERY_MULT_MIN) batteryMultiplier = BATTERY_MULT_MIN;
+        if (batteryMultiplier > BATTERY_MULT_MAX) batteryMultiplier = BATTERY_MULT_MAX;
     }
 }
 
@@ -1077,15 +1033,52 @@ void main()
     // initially keeping ll the bits as high and switching on all the LED's
 
     eeprom_distance = eeprom_distance_read();
-    isSecond = (char)Memory_Read (memoryAddressInitial+eepromAddress);
-	distance_kilometers = eeprom_distance;
-    currentBattery = ADC_Read_avg(9);
-    currentBattery = adc_multiplier * batteryMultiplier * currentBattery;
-    currentBatteryThreshold =  currentBattery;	
+    isSecond = (unsigned char)Memory_Read(memoryAddressInitial + eepromAddress);
+    distance_kilometers = eeprom_distance;
+
+    // Latch battery type from RB2/RB6 once at boot.
+    // RB2: 0 -> 60V, 1 -> 48V; RB6: 0 -> Lithium, 1 -> Lead Acid.
+    // batteryTypeIndex: 0 = 48V Li, 1 = 48V Lead, 2 = 60V Li, 3 = 60V Lead.
+    {
+        unsigned char rb2 = (RB2) ? 1 : 0;
+        unsigned char rb6 = (RB6) ? 1 : 0;
+        batteryTypeIndex = (rb2 ? 0 : 2) + (rb6 ? 1 : 0);
+    }
+
+    {
+        long int rawBoot = ADC_Read_avg(9);
+        currentBattery = (int)((rawBoot * (long)batteryMultiplier * 5855L) / 10000000L);
+    }
+    currentBatteryThreshold = currentBattery;
 
     while(1)
     {
-        asm("nop");
+        asm("clrwdt");
+
+        // Consume deferred EEPROM writes set by ISR-dispatched tasks.
+        if (pendingDistanceWrite)
+        {
+            unsigned long snapshotKm;
+            unsigned long snapshotPrev;
+            // Atomic snapshot: 32-bit reads need protection from ISR.
+            GIE = 0;
+            snapshotKm = distance_kilometers;
+            snapshotPrev = eeprom_distance;
+            GIE = 1;
+
+            eeprom_distance_write(snapshotKm, snapshotPrev);
+
+            GIE = 0;
+            eeprom_distance = distance_kilometers;
+            pendingDistanceWrite = 0;
+            GIE = 1;
+        }
+
+        if (pendingStandstillWrite)
+        {
+            Memory_Write(eepromAddress + memoryAddressInitial, 2);
+            pendingStandstillWrite = 0;
+        }
     }
 }
 
