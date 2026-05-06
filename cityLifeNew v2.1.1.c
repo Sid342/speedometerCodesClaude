@@ -788,7 +788,9 @@ void handleFirstAndSecondFlags()
         displayVoltage         = 0;
         displayDistanceCount++;
         distanceBatteryDisplay = eeprom_distance;
-        isFirst++;
+        /* FIX-Audit-C: cap isFirst so unsigned char wrap (255 -> 0 -> 1)
+           doesn't re-trigger the boot-time alternator setup branch. */
+        if (isFirst < 200) isFirst++;
     }
 }
 
@@ -847,7 +849,14 @@ void batteryMultiplierCalculation()
         /* batteryMultiplier = 502 / (rawBatt * adc_multiplier)
            adc_multiplier = 0.0005855 = 5855/10000000
            => batteryMultiplier = 502 * 10000000 / (rawBatt * 5855)          */
-        if (rawBatt == 0) rawBatt = 1;  /* guard divide-by-zero */
+        /* FIX-Audit-D: if ADC returned 0 (timeout / no battery connected),
+           skip the calibration write entirely. Previous behavior used
+           rawBatt=1 which clamps to 554 and persists a wrong multiplier. */
+        if (rawBatt == 0)
+        {
+            batteryMultiplier = 380;        /* sane default for this run */
+            return;                         /* do NOT persist sentinel  */
+        }
         batteryMultiplier = (int)((unsigned long long)502ULL * 10000000ULL /
                                   ((unsigned long long)rawBatt * 5855ULL));
 
@@ -886,14 +895,14 @@ void interrupt Timer1_Isr()
         TMR1IF = 0;
         bitsTimer++;
 
-        /* Indicator blink — ~6.4s period (200 * 32ms) */
-        if (timer1IndicatorCountLeft == 200)
+        /* Indicator blink — ~480ms half-period (15 * 32ms) (FIX-Audit-A) */
+        if (timer1IndicatorCountLeft >= 15)
         {
             timer1IndicatorCountLeft = 0;
             leftIndicatorFlag = (RB4) ? !leftIndicatorFlag : 0;
         }
 
-        if (timer1IndicatorCountRight == 200)
+        if (timer1IndicatorCountRight >= 15)
         {
             timer1IndicatorCountRight = 0;
             rightIndicatorFlag = (RB5) ? !rightIndicatorFlag : 0;
@@ -945,9 +954,14 @@ void interrupt Timer1_Isr()
             break;
         case 40:
             timer1Count = 0;
-            /* FIX-6: defer EEPROM write out of ISR */
+            /* FIX-6: defer EEPROM write out of ISR.
+               FIX-Audit-B: do NOT set pendingStandstillWrite here. It was
+               firing every 1.28s unconditionally, writing "2" to EEPROM
+               byte 5 ~2800 times/hr — would exhaust the byte's 100k write
+               endurance in roughly 36 hours of operation. The standstill
+               flag is properly set from handleStandstillLogic when
+               isSecond hits the trigger value. */
             pendingDistanceWrite   = 1;
-            pendingStandstillWrite = 1;
             break;
         default:
             break;
@@ -966,9 +980,11 @@ void main()
     OSCCON = 0x71;          /* 16MHz internal oscillator */
     OPTION_REG = 0x07;
 
-    batteryMultiplierCalculation();
-    timer1_Initialize();
-
+    /* FIX-Audit-E: configure I/O direction BEFORE enabling Timer1 ISR.
+       Previous order enabled the ISR (which writes RA1..RA6/RB0 for
+       display mux and reads RB2..RB6 for status) before TRIS/WPU were
+       set, so the first ~32 ms of operation drove indeterminate states
+       and pull-ups were not yet active when battery-type pins were read. */
     TRISA = 0b0;            /* RA1-RA6 all outputs */
     TRISB = 0b11111110;     /* RB1-RB7 inputs, RB0 output */
     WPUA  = 0b00000000;
@@ -977,12 +993,20 @@ void main()
 
     PORTA = 0b0;
 
+    /* Brief settle for pull-ups before sampling type pins / battery */
+    {
+        unsigned int s;
+        for (s = 0; s < 2000; s++) asm("nop");
+    }
+
+    batteryMultiplierCalculation();
+
     /* Boot display: all segments on */
     writeBytes(0xFFFFFFFF);
     RA4 = 0; RA5 = 0; RA6 = 0; RB0 = 0;
     latchBytes();
 
-    /* FIX-13: read battery type pins once at boot */
+    /* FIX-13: read battery type pins once at boot (after pull-ups stable) */
     {
         unsigned char rb6 = RB6;
         unsigned char rb2 = RB2;
@@ -991,12 +1015,13 @@ void main()
 
     {
         unsigned long dist_init = eeprom_distance_read();
-        GIE = 0;
         eeprom_distance     = dist_init;
         distance_kilometers = dist_init;
-        GIE = 1;
     }
     isSecond           = (unsigned char)Memory_Read(memoryAddressInitial + eepromAddress);
+
+    /* Now safe to start the ISR — all pin state and globals are valid. */
+    timer1_Initialize();
     /* Main loop — ISR does the work; main consumes deferred flags */
     while (1)
     {
