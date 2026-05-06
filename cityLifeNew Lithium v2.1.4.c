@@ -15,6 +15,17 @@
 
     Fixes applied: FIX-1 through FIX-15, batteryMultiplierCalc fix,
                    critical type fixes, volatile on ISR-shared globals.
+
+    Audit pass (citylife-v2.1.4-audit):
+        FIX-A1 indicator blink period reduced from 200 (~6.4 s) to 16 (~0.5 s)
+        FIX-A2 batteryMultiplierCalculation now averages multiple ADC samples
+        FIX-A3 indicator counter comparison '==' -> '>=' to avoid wrap miss
+        FIX-A4 EEPROM valid-flag write order: clear flag BEFORE distance bytes,
+               re-set flag AFTER all bytes succeed, so a power-loss mid-write
+               leaves the flag invalid (boot re-zeros distance instead of
+               loading torn bytes)
+        FIX-A5 multiplexer segment select moved AFTER latchBytes() to avoid
+               displaying stale shift-register contents on the next segment
 */
 
 #include <cms.h>
@@ -43,6 +54,11 @@
 /* Fixed-point EMA: alpha = 26/256 ~ 0.1 (FIX-7) */
 #define ADC_ALPHA_FP            26U
 #define NUM_CHANNELS            16
+
+/* FIX-A1: indicator blink period.  ISR cadence is ~32 ms.
+ * 16 ticks * 32 ms = 512 ms half-period (legal blink ~0.5 s).
+ * Old value 200 -> 6.4 s, far too slow. */
+#define INDICATOR_BLINK_TICKS   16U
 
 /* Speed formula constants (FIX-8) */
 /* scaledVoltage = raw * 21361 / 100000  (approx raw * adc_multiplier_speed * speedMultiplier) */
@@ -554,12 +570,29 @@ int eeprom_distance_write(unsigned long distance_write_value,
     int timeout  = 0;
     int mainFlag = 1;
     unsigned char flag[3] = {1, 1, 1};   /* FIX-4: init to 1 */
+    unsigned char any_byte_changed = 0;
 
     for (int i = 0; i < 3; i++) {
         distanceTravelled[i]     = (int)(distance_write_value   % 100);
         distance_write_value    /= 100;
         initialDistance[i]       = (int)(distance_initial_value % 100);
         distance_initial_value  /= 100;
+        if (distanceTravelled[i] != initialDistance[i])
+            any_byte_changed = 1;
+    }
+
+    /* FIX-A4: invalidate the valid-flag BEFORE rewriting any distance byte
+     * so that a power-loss between distance byte writes can be detected on
+     * next boot.  Without this step, the previously-set flag (0xA5) would
+     * remain valid even though the distance bytes are torn.             */
+    if (any_byte_changed) {
+        timeout = 0;
+        unsigned char inv_ok = 0;
+        while (!inv_ok && timeout <= 10) {
+            inv_ok = Memory_Write(EEPROM_VALID_ADDR, 0x00);
+            timeout++;
+        }
+        if (!inv_ok) return 0;   /* couldn't invalidate; abort */
     }
 
     for (int i = 0; i < 3; i++) {
@@ -575,8 +608,13 @@ int eeprom_distance_write(unsigned long distance_write_value,
 
     /* FIX: && not & */
     if (flag[0] == 1 && flag[1] == 1 && flag[2] == 1) {
-        if (Memory_Read(EEPROM_VALID_ADDR) != EEPROM_VALID_FLAG)
+        /* FIX-A4: re-set the valid flag only after all distance bytes
+         * succeeded.  Always rewrite (do not skip on read-back match) so
+         * the case where we just invalidated above is closed.           */
+        if (any_byte_changed
+            || Memory_Read(EEPROM_VALID_ADDR) != EEPROM_VALID_FLAG) {
             Memory_Write(EEPROM_VALID_ADDR, EEPROM_VALID_FLAG);
+        }
         mainFlag = 1;
     } else {
         mainFlag = 0;
@@ -832,37 +870,49 @@ void interrupt Timer1_Isr()
         TMR1IF = 0;
         bitsTimer++;
 
-        if (timer1IndicatorCountLeft == 200) {
+        /* FIX-A1, FIX-A3: blink at INDICATOR_BLINK_TICKS, use '>=' so a
+         * missed compare due to off-tick increments still triggers the
+         * reset on the next ISR (was '== 200' which would wrap silently
+         * if the counter ever skipped 200). */
+        if (timer1IndicatorCountLeft >= INDICATOR_BLINK_TICKS) {
             timer1IndicatorCountLeft = 0;
             leftIndicatorFlag = (RB4) ? !leftIndicatorFlag : 0;
         }
 
-        if (timer1IndicatorCountRight == 200) {
+        if (timer1IndicatorCountRight >= INDICATOR_BLINK_TICKS) {
             timer1IndicatorCountRight = 0;
             rightIndicatorFlag = (RB5) ? !rightIndicatorFlag : 0;
         }
 
+        /* FIX-A5: multiplex sequence — blank all segments BEFORE latching new
+         * shift-register contents so the previously-selected segment is not
+         * driven with the new (uncorrelated) data for a brief window, and
+         * the next segment is not driven with stale shift-register data.
+         * Order: blank -> shift -> latch -> select new segment.         */
         switch (bitsTimer) {
         case 1:
+            RA5 = 1; RA6 = 1; RB0 = 1;        /* blank all */
             bitsCalculation4();
             bitsCalculation1();
-            RA5 = 0; RA6 = 1; RB0 = 1;
             asm("nop"); asm("clrwdt"); asm("nop");
             latchBytes();
+            RA5 = 0; RA6 = 1; RB0 = 1;        /* enable seg 1 */
             break;
         case 2:
+            RA5 = 1; RA6 = 1; RB0 = 1;        /* blank all */
             bitsCalculation5();
             bitsCalculation2();
-            RA5 = 1; RA6 = 0; RB0 = 1;
             asm("nop"); asm("clrwdt"); asm("nop");
             latchBytes();
+            RA5 = 1; RA6 = 0; RB0 = 1;        /* enable seg 2 */
             break;
         case 3:
+            RA5 = 1; RA6 = 1; RB0 = 1;        /* blank all */
             bitsCalculation6();
             bitsCalculation3();
-            RA5 = 1; RA6 = 1; RB0 = 0;
             asm("nop"); asm("clrwdt"); asm("nop");
             latchBytes();
+            RA5 = 1; RA6 = 1; RB0 = 0;        /* enable seg 3 */
             bitsTimer = 0;
             break;
         default:
@@ -892,9 +942,28 @@ void batteryMultiplierCalculation()
     batteryMultiplier = (int)Memory_Read(eepromAddress + batteryMultiplierAddress);
 
     if (batteryMultiplier == 255) {
+        /* Power-on settling delay before the first calibration sample. */
         for (int i = 0; i <= 1000; i++) asm("nop");
 
-        unsigned int rawBatt = ADC_Read_avg(9);
+        /* FIX-A2: average a small bounded burst of ADC reads before
+         * calibrating, instead of trusting a single EMA reading at boot.
+         * The EMA seeding behaviour of ADC_Read_avg means the first call
+         * just returns the raw sample; subsequent calls smooth in.
+         * Eight samples with a short inter-sample delay gives a stable
+         * baseline without pulling in any timer dependency.            */
+        unsigned long battSum = 0;
+        const unsigned char CAL_SAMPLES = 8;
+        for (unsigned char s = 0; s < CAL_SAMPLES; s++) {
+            unsigned int r = ADC_Read_avg(9);
+            battSum += (unsigned long)r;
+            for (int d = 0; d < 200; d++) asm("nop");   /* small spacing */
+            asm("clrwdt");
+        }
+        unsigned int rawBatt = (unsigned int)(battSum / CAL_SAMPLES);
+
+        /* Defensive: rawBatt of 0 would divide-by-zero below. */
+        if (rawBatt == 0) rawBatt = 1;
+
         /* batteryMultiplier = 502 / (rawBatt * adc_multiplier)
          * adc_multiplier = 0.0005855
          * => batteryMultiplier = 502 * 10000000 / (rawBatt * 5855)     */
