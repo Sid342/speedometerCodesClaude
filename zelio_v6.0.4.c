@@ -4,8 +4,14 @@
 //--- Global Configuration Macros ---
 #define tmrh 0xEB     // Timer1 high byte reload value
 #define tmrl 0x10     // Timer1 low byte reload value (~333µs delay)
-#define startByte 0x25
 #define LATCH_SEQ()  { asm("clrwdt"); latchBytes();asm("clrwdt");  }
+
+// Safe configurable caps — clamp ranges so a stuck pin or transient
+// glitch during initialize() can't push the firmware past the
+// hardware envelope.
+#define MAX_SPEED_HARD_CAP  60   // km/h ceiling regardless of frame
+#define BATTERY_LIMIT_MIN   48
+#define BATTERY_LIMIT_MAX   72
 
 #define WARM_UP_PERIOD 1
 #define batterySamplingDown 20 // 1200 // taking an average for these many times before changing the battery level
@@ -24,12 +30,12 @@
 unsigned char maxCurrentSpeed = 50; // Maximum speed in km/h
 unsigned char frameBuffer[12]; // Buffer for received data frame
 unsigned char frameCopy[12];  // This will be used for safe processing
-unsigned char lastRB5 = 0, nowRB5 = 0;
+unsigned char lastRB5 = 0;
 unsigned int lastTick = 0;
 
 
-volatile unsigned int tickCount = 0,deltaCount = 0;  // increments every 600 µs
-volatile unsigned char bitPos = 0, bitIndex  = 0;  // increments every 600 µs
+volatile unsigned int tickCount = 0;  // increments every Timer1 ISR tick
+unsigned char bitPos = 0, bitIndex  = 0;  // main-loop only — bit-stream decode counters
 
 unsigned int tempBytes = 0;
 unsigned char byte_position = 0,charLength = 0; // Position in the frame buffer for the next byte
@@ -37,6 +43,7 @@ unsigned char byte_position = 0,charLength = 0; // Position in the frame buffer 
 unsigned char syncDetected = 0, skipEdge = 0; // Flag to indicate if sync has been detected
 
 volatile unsigned char flag_currentSpeedDistance = 0,flag_processFaultData = 0,flag_distanceWrite = 0,flag_batteryDisplay = 0, flag_distanceVoltageAlt = 0;
+volatile unsigned char frameComplete = 0;  // RBIF/main handshake: set when a verified frame is in frameCopy
 
 volatile unsigned char displayVoltage = 0;  // 0 = high voltage, 1 = low voltage reference
 volatile unsigned char currentSpeed = 0;  // Processed speed for display
@@ -46,8 +53,7 @@ volatile unsigned int batteryLowCount = 0; // Battery low count for display
 volatile unsigned char batteryLowFlag = 0; // Battery low count for display
 unsigned char batteryLevelLimit = 0;
 
-int currentSpeedDisplay = 0, tempCurrentSpeed = 0;
-char timerCountSpeed = 0;
+int currentSpeedDisplay = 0;
 
 
 // Timer/Indicator counters (used in Timer1 ISR)
@@ -1124,6 +1130,15 @@ void initialize(){
     if(RB3==0){
         maxCurrentSpeed = 25; // Set max speed to 25 km/h
     }
+
+    // Defensive clamp — never trust a pin-derived config blindly.
+    if (maxCurrentSpeed == 0 || maxCurrentSpeed > MAX_SPEED_HARD_CAP) {
+        maxCurrentSpeed = MAX_SPEED_HARD_CAP;
+    }
+    if (batteryLevelLimit != 60 && batteryLevelLimit != 48 && batteryLevelLimit != 72) {
+        batteryLevelLimit = BATTERY_LIMIT_MAX; // safe default
+    }
+
     numberLength = 2;
     distance2ndDigit = (batteryLevelLimit) % 10; // Get the tens digit
     distance3rdDigit = (batteryLevelLimit / 10) % 10; // Get the hundreds digit
@@ -1175,28 +1190,40 @@ void main(void) {
                             if (byte_position < 12) {
                                 frameBuffer[byte_position++] = tempBytes;
                             } else {
-                                syncDetected = 0;
+                                // Overflow — drop sync and reset decode counters
+                                // so a runaway bit-stream can't keep tail-stomping.
+                                syncDetected  = 0;
+                                byte_position = 0;
+                                tempBytes     = 0;
                             }
                             charLength = 0;
                         }
 
                         if (byte_position == 12) {
                             syncDetected = 0;
-                            // Optionally trigger frame processing here
+                            // Verify XOR before exposing the frame to fault decode.
                             if (calculate_xor(frameBuffer[0]) == frameBuffer[11]) {
-                                GIE = 0;  // disable interrupts
+                                // Snapshot frameBuffer → frameCopy with interrupts
+                                // disabled so a partially-built next frame can't
+                                // be observed mid-copy by ISR-driven consumers.
+                                GIE = 0;
                                 for (int i = 0; i < 12; ++i) frameCopy[i] = frameBuffer[i];
-                                GIE = 1;  // re-enable interrupts
+                                frameComplete         = 1;  // hand-off: frameCopy is now stable
+                                GIE = 1;
                                 flag_processFaultData = 1;
                                 readData              = 1;
                             }
+                            byte_position = 0;  // always reset so the next frame starts clean
                         }
 
                         if (bitIndex >= 96) {
-                            // Timeout/reset guard
-                            syncDetected = 0;
-                            charLength = 0;
-                            bitIndex = 0;
+                            // Timeout/reset guard — clear all decode state so
+                            // the next sync starts from a clean slate.
+                            syncDetected  = 0;
+                            charLength    = 0;
+                            bitIndex      = 0;
+                            byte_position = 0;
+                            tempBytes     = 0;
                         }
                     }
                     bitPos++;
@@ -1234,7 +1261,11 @@ void main(void) {
         }
         if(flag_processFaultData){
             flag_processFaultData = 0; // Clear flag once processed
-            processFaultData ();
+            if (frameComplete) {
+                // Only decode when the producer has handed off a stable frame.
+                processFaultData ();
+                frameComplete = 0;
+            }
         }
         if (flag_currentSpeedDistance) {
                 eeprom_distance = eeprom_distance_read(); // Read distance from EEPROM
