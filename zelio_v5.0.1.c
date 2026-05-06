@@ -22,7 +22,7 @@
 
 
 unsigned char frameBuffer[12]; // Buffer for received data frame; written and read only from main-loop edge decoder
-unsigned char frameCopy[12];  // Snapshot of frameBuffer taken with GIE disabled; used by processFaultData
+volatile unsigned char frameCopy[12];  // Snapshot of frameBuffer taken with GIE disabled; read by Timer1 ISR (bitsCalculation1) and processFaultData
 volatile unsigned char lastRB5 = 0;     // Last sampled RB5 level — written and read inside RBIF
 unsigned int lastTick = 0;              // Decoder phase reference (main loop only)
 
@@ -420,9 +420,16 @@ void bitsCalculation6(){
 
 }
 
-unsigned char calculate_xor(unsigned char xor_result){
-    xor_result ^= frameBuffer[1] ^ frameBuffer[2] ^ frameBuffer[3] ^ frameBuffer[4] ^
-                  frameBuffer[5] ^ frameBuffer[6] ^ frameBuffer[7] ^ frameBuffer[8] ^ frameBuffer[9] ^ frameBuffer[10];
+// XOR check helper: caller supplies the seed (byte 0) AND the buffer to fold over,
+// because the parser validates against frameBuffer[] (live, mid-decode buffer is fine —
+// the call happens immediately after the byte-12 commit) and processFaultData
+// re-validates the snapshot frameCopy[] (so the check covers the bytes actually being decoded).
+// Previously this function always read frameBuffer[], even when called with frameCopy[0]
+// as the seed — the second pass was a "is the snapshot consistent with the *current* live
+// buffer" check, not a snapshot-integrity check.
+unsigned char calculate_xor_buf(unsigned char xor_result, const volatile unsigned char *buf){
+    xor_result ^= buf[1] ^ buf[2] ^ buf[3] ^ buf[4] ^
+                  buf[5] ^ buf[6] ^ buf[7] ^ buf[8] ^ buf[9] ^ buf[10];
     return xor_result;
 }
 
@@ -470,8 +477,8 @@ static inline void updateResetSequence(char reverse, char brake, char other) {
 
 void processFaultData(void) {
 
-    if (calculate_xor(frameCopy[0]) != frameCopy[11]) {
-        return;  // Abort — corrupted frame
+    if (calculate_xor_buf(frameCopy[0], frameCopy) != frameCopy[11]) {
+        return;  // Abort — corrupted frame (snapshot integrity check)
     }
     if (frameCopy[11]==0xFF || frameCopy[11]==0x00) {
         return;  // Abort — corrupted frame
@@ -490,26 +497,28 @@ void processFaultData(void) {
     int diff = (int)b8 - (int)b7;            // raw delta
     int diff2 = (int)b7 - (int)b9;          // raw delta
     if (diff < 0) diff += 256;               // wrap underflow
-    int speed = (diff2<<8)+diff;
+    if (diff2 < 0) diff2 += 256;             // wrap underflow — ensure non-negative before <<8
+    // Use unsigned long for the shift to avoid signed-overflow / UB on a 16-bit int target.
+    unsigned long speed = ((unsigned long)diff2 << 8) + (unsigned long)diff;
 
     speed = speed /14;
     if(speed!=0) speed+=1;
     if(speed>50){
-        speed = 50; // cap speed at 60
+        speed = 50; // cap speed at 50
     }
     if(gear==1){
         if(speed>25){
-            speed = 25; // cap speed at 35 in gear 1
+            speed = 25; // cap speed at 25 in gear 1
         }
     }
     if(gear==2){
         if(speed>35){
-            speed = 35; // cap speed at 35 in gear 1
+            speed = 35; // cap speed at 35 in gear 2
         }
     }
     if(gear==3){
         if(speed>50){
-            speed = 50; // cap speed at 35 in gear 1
+            speed = 50; // cap speed at 50 in gear 3
         }
     }
 
@@ -517,8 +526,13 @@ void processFaultData(void) {
 
     if(RB3==1){
         if(currentSpeed>25){
-            currentSpeed = 25; // cap speed at 25 if RB7 is low
+            currentSpeed = 25; // cap speed at 25 if RB3 is high (chassis-side override)
         }
+    }
+
+    // Parking: clamp speed to 0 so distance does not accumulate while parked.
+    if (frameCopy[2] & 0b10) {
+        currentSpeed = 0;
     }
 
 
@@ -787,9 +801,9 @@ void batteryDisplay()
             downResetCounter = 0;
         }
         if (downTimer >= batterySamplingDown) { // 20 consecutive seconds below threshold for a decrease
-            batteryLevel--;
-            if (batteryLevel < 0)
-                batteryLevel = 0;  // Clamp to minimum level
+            // Guard before decrement: batteryLevel is unsigned, so the prior `if (batteryLevel < 0)`
+            // was dead code and would have already wrapped to 255 by the time it ran.
+            if (batteryLevel > 0) batteryLevel--;
 
             // Reset all timers after a level change.
             upTimer = 0;
@@ -1097,7 +1111,7 @@ void main(void) {
                         }
                         bitIndex++;
                         if (byte_position == 12) {
-                            if (calculate_xor(frameBuffer[0]) == frameBuffer[11]) {
+                            if (calculate_xor_buf(frameBuffer[0], frameBuffer) == frameBuffer[11]) {
                                 GIE = 0;  // disable interrupts
                                 for (int i = 0; i < 12; ++i) frameCopy[i] = frameBuffer[i];
                                 GIE = 1;  // re-enable interrupts
