@@ -104,7 +104,7 @@ int displayVoltage = 0;
 int distanceVoltageTimer = 50;
 // Using this to set up a timer duration for displaying the ditance/voltage
 int displayVoltageCount = 50;
-unsigned long long int distanceBatteryDisplay = 0;
+unsigned long int distanceBatteryDisplay = 0;
 int displayDistanceCount = 0;
 char numberLength = 0;
 int displayBatteryValue = 0;
@@ -648,7 +648,13 @@ void currentSpeedDistanceCalculations()
     //                    ~= raw * 21361 / 100000.
     long int raw = ADC_Read_avg(15);
     currentSpeedVoltage = (raw * 21361L) / 100000L;
-    eeprom_distance = distance_kilometers;
+    // NOTE: do NOT write `eeprom_distance = distance_kilometers` here.
+    // After a km rollover (distanceWriteCalculations) sets pendingDistanceWrite,
+    // the main loop snapshots `distance_kilometers` and `eeprom_distance` and
+    // calls eeprom_distance_write which only writes the bytes that differ.
+    // Overwriting eeprom_distance here would erase the "previous" reference
+    // before main can persist it -> rollover km never reaches EEPROM.
+    // eeprom_distance is updated only by main after a successful EEPROM write.
 
     // Hysteresis: only update if the new reading differs by 7 or more counts.
     if (calculate_abs((int)(currentSpeedVoltage - initialSpeedVoltage)) < 7) {
@@ -684,26 +690,37 @@ void batteryMapping(int voltageType, int isMovingBin)
 {
     // Thresholds come from the static const BATTERY_TABLE indexed by
     // batteryTypeIndex (latched once at boot from RB2 and RB6).
+    // t[0] = level-4 threshold (highest), t[3] = level-1 threshold (lowest).
     const unsigned int *t = BATTERY_TABLE[batteryTypeIndex];
 
-    // Map battery level based on thresholds
-    if (currentBatteryThreshold >= (int)t[0])
-        currentBatteryLevel = 4;
-    else if (currentBatteryThreshold >= (int)t[1])
-        currentBatteryLevel = 3;
-    else if (currentBatteryThreshold >= (int)t[2])
-        currentBatteryLevel = 2;
-    else if (currentBatteryThreshold >= (int)t[3])
-        currentBatteryLevel = 1;
-    else
-        currentBatteryLevel = 0;
+    // Asymmetric hysteresis: moving DOWN uses the bare threshold; moving UP
+    // requires threshold + HYSTERESIS_BUFFER so a battery hovering near a
+    // threshold cannot hunt between bars.
+    char prev = initialBatteryLevel;
+    char target;
 
-    // Apply hysteresis for battery level adjustments
-    for (int i = 0; i < 4; i++) {
-        if (currentBatteryThreshold >= (int)t[i] + HYSTERESIS_BUFFER) {
-            currentBatteryLevel = 4 - i;
-            break;
+    if (currentBatteryThreshold >= (int)t[0])      target = 4;
+    else if (currentBatteryThreshold >= (int)t[1]) target = 3;
+    else if (currentBatteryThreshold >= (int)t[2]) target = 2;
+    else if (currentBatteryThreshold >= (int)t[3]) target = 1;
+    else                                            target = 0;
+
+    if (target > prev) {
+        // Going UP: require the upper threshold + buffer to actually move.
+        // For each band higher than prev, check threshold + BUFFER.
+        char up = prev;
+        for (char i = 0; i < 4; i++) {
+            char level = (char)(4 - i);
+            if (level <= prev) break;
+            if (currentBatteryThreshold >= (int)t[i] + HYSTERESIS_BUFFER) {
+                up = level;
+                break;
+            }
         }
+        currentBatteryLevel = up;
+    } else {
+        // Going DOWN or unchanged: use the bare-threshold mapping.
+        currentBatteryLevel = target;
     }
 }
 
@@ -830,7 +847,9 @@ void handleFirstAndSecondFlags()
         displayVoltage = 0;
         displayDistanceCount++;
         distanceBatteryDisplay = eeprom_distance;
-        isFirst++;
+        // Saturate isFirst past the boot sequence so the unsigned-char counter
+        // cannot wrap from 255 back to 0/1/21 and re-enter boot display.
+        if (isFirst < 100) isFirst++;
     }
 }
 
