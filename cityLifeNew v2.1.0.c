@@ -48,7 +48,6 @@ volatile unsigned long int distance_kilometers = 0;
 volatile long int distance_mm = 0;     // accumulator; 100000 units = 1 km
 
 // Battery
-volatile int currentBattery = 0;
 volatile int currentBatteryInstant = 0;
 volatile int emaBattery = 0;
 volatile char batteryLevel = 4;
@@ -73,7 +72,6 @@ volatile int distanceVoltageTimer = 50;
 volatile int displayVoltageCount = 50;
 volatile unsigned long int distanceBatteryDisplay = 0;
 volatile int displayDistanceCount = 0;
-volatile char numberLength = 0;
 
 // Deferred EEPROM write flags (set in ISR/task, consumed in main loop)
 volatile unsigned char pendingDistanceWrite = 0;
@@ -326,7 +324,8 @@ void bitsCalculation6() {
     if (batteryLevel == 0) finalBit = finalBit | 1;
 
     // battery bar bits [4:1]
-    volatile int temp = 0;
+    // FIX-19: dropped `volatile` on automatic local — forced memory access on every read in ISR
+    int temp = 0;
     if      (batteryLevel == 4) temp = 0b1111;
     else if (batteryLevel == 3) temp = 0b0111;
     else if (batteryLevel == 2) temp = 0b0011;
@@ -335,7 +334,6 @@ void bitsCalculation6() {
 
     finalBit = finalBit << 4;
     finalBit = finalBit | temp;
-    temp = 0;
 
     finalBit = finalBit << 1;       // fault blank
 
@@ -422,6 +420,16 @@ unsigned int Memory_Read(unsigned int Addr) {
 
 unsigned char Memory_Write(unsigned int Addr, unsigned char Value) {
     volatile unsigned char i = 0;
+    // FIX-21: poll WR before starting next write. The previous Memory_Write returned
+    // immediately after setting WR=1 (without waiting for completion). On rapid
+    // back-to-back writes (e.g. 3 distance bytes), loading EEADR/EEDAT for the new
+    // write while the previous EEPROM write was still in progress could corrupt the
+    // in-flight write. WR self-clears in hardware when the write completes (~2-5ms).
+    volatile unsigned int wr_timeout = 0;
+    while (WR) {
+        asm("clrwdt");
+        if (++wr_timeout > 60000) break;   // safety bail (~> max EEPROM write time)
+    }
     EEADR = Addr;
     EEDAT = Value;
     EECON1 = 0;
@@ -459,7 +467,9 @@ unsigned long int eeprom_distance_read() {
     unsigned int d2 = (unsigned int)Memory_Read(eepromAddress + 1);
     unsigned int d3 = (unsigned int)Memory_Read(eepromAddress + 2);
 
-    if ((d1 == 255) & (d2 == 255) & (d3 == 255)) {
+    // FIX-20: was `&` (bitwise) — works for 0/1 booleans but no short-circuit and
+    // misleading; use `&&` (logical AND) for clarity and to allow short-circuit evaluation
+    if ((d1 == 255) && (d2 == 255) && (d3 == 255)) {
         Memory_Write(eepromAddress, 0);
         Memory_Write(eepromAddress + 1, 0);
         Memory_Write(eepromAddress + 2, 0);
@@ -696,8 +706,8 @@ void handleFirstAndSecondFlags() {
 }
 
 // FIX (dead branch): collapse redundant RB6 branch — both paths were identical
+// FIX-18: removed dead numberLength assignment (variable was set here, never read)
 void distanceVoltageAlternatorFunction() {
-    numberLength = 5;
     if (isSecond > 190)
         handleStandstillLogic();
     else
@@ -827,16 +837,27 @@ void main() {
     OSCCON = 0x71;          // 16MHz internal oscillator
     OPTION_REG = 0x07;
 
-    batteryMultiplierCalculation();
-    timer1_Initialize();
-
+    // FIX-23: configure GPIO direction and pull resistors BEFORE any peripheral I/O.
+    // The original code called batteryMultiplierCalculation() (ADC + EEPROM) and
+    // timer1_Initialize() (which enables GIE — ISR can fire driving the shift
+    // register on RA1/RA2/RA3) while TRISA/TRISB/WPDB/WPUB were still at their
+    // power-on defaults. Pin levels were undefined during early-boot ADC sample
+    // and the first few ISR ticks could write to pins that had not yet been
+    // declared as outputs.
     TRISA = 0b0;            // RA1–RA6 all outputs
     TRISB = 0b11111110;     // RB0 output; RB1–RB7 inputs
     WPUA = 0b00000000;
-    WPDB = 0b00111100;      // pull-down on RB2, RB3, RB4, RB5
-    WPUB = 0b1000100;       // pull-up on RB2 and RB6
-
+    // FIX-22: RB2 had BOTH pull-down (WPDB bit 2) AND pull-up (WPUB bit 2) enabled —
+    // resistor short / wasted current. RB2 is the battery-type jumper-to-GND, so
+    // a pull-up is correct (open jumper = 1, closed jumper = 0). Removed RB2 from
+    // WPDB. Also rewrote WPUB literal as full 8 bits to avoid ambiguity (was
+    // 7 digits `0b1000100` which is harder to read but resolves to the same value).
+    WPDB = 0b00111000;      // pull-down on RB3, RB4, RB5 (was 0b00111100 — RB2 conflict)
+    WPUB = 0b01000100;      // pull-up on RB2 (battery-type jumper) and RB6 (left indicator gate)
     PORTA = 0b0;
+
+    // FIX-23: battery multiplier (which uses ADC + EEPROM) now runs after GPIO setup
+    batteryMultiplierCalculation();
 
     // Boot display: all segments on briefly
     writeBytes(0xFFFFFFFF);
@@ -852,9 +873,12 @@ void main() {
     isSecond = (unsigned char)Memory_Read(memoryAddressInitial + eepromAddress);
     distance_kilometers = eeprom_distance;
 
-    // Boot battery reading
-    currentBattery = (int)((unsigned long)ADC_Read_avg_fp(9, &emaBatteryRaw, EMA_BATTERY_ALPHA_FP)
-                            * (unsigned long)batteryMultiplier * 5855UL / 10000000UL);
+    // FIX-23: Timer1 (which enables GIE) is now initialized last so the ISR cannot
+    // fire while configuration is still in progress. Boot battery sample (formerly
+    // stored in dead `currentBattery`) was removed — it was never read by any
+    // display function; battery EMA accumulator `emaBatteryRaw` was already
+    // primed by batteryMultiplierCalculation.
+    timer1_Initialize();
 
     // FIX-6: Main loop handles all deferred EEPROM writes
     while (1) {
