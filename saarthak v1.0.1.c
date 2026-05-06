@@ -676,8 +676,14 @@ void batteryDisplay()
 {
     // Integer scaling: was adc_multiplier (0.0005855) * batteryMultiplier * raw — float library on PIC16F.
     // Replacement: (raw * batteryMultiplier * 5855) / 10000000  — equivalent magnitude, no float.
+    // AUDIT FIX: rawBatt(<=4095) * batteryMultiplier(<=554) * 5855 = up to 1.328e10, exceeds 32-bit
+    // signed long max (2.147e9). Compute in two stages to keep every intermediate inside long.
+    //   stage1 = (raw * 5855) / 10000   → max 4095 * 5855 / 10000 = 2397, fits in long
+    //   stage2 = (stage1 * batteryMultiplier) / 1000 → max 2397 * 554 / 1000 = 1327, fits in int
+    // Equivalent to (raw * batteryMultiplier * 5855) / 10000000 with rounding within ~0.05%.
     long int rawBatt = ADC_Read_avg_fp(9, &emaBatteryRaw, EMA_ALPHA_FP);
-    currentBatteryInstant = (int)(((long int)rawBatt * batteryMultiplier * 5855L) / 10000000L);
+    long int battStage1 = (rawBatt * 5855L) / 10000L;
+    currentBatteryInstant = (int)((battStage1 * batteryMultiplier) / 1000L);
 
     const int *thresholds = BATTERY_TABLE[batteryTypeIndex];
 
@@ -1018,13 +1024,30 @@ void main()
     else if (RB2 == 1 && RB6 == 0) batteryTypeIndex = 2;   // 48V Lithium
     else                            batteryTypeIndex = 3;   // 60V Lithium
 
-    eeprom_distance = eeprom_distance_read();
-    isSecond = (unsigned char)Memory_Read(memoryAddressInitial + eepromAddress);
-    distance_kilometers = eeprom_distance;
+    // AUDIT FIX: read EEPROM into locals first (Memory_Read/Write internally toggle GIE so we
+    // cannot wrap them inside an outer GIE guard), then commit to the volatile globals under
+    // a critical section. distance_kilometers and eeprom_distance are 32-bit; without the guard
+    // the four-byte stores can be torn against the ISR's bitsCalculation/handleFirstAndSecondFlags
+    // which read eeprom_distance.
+    unsigned long int eeprom_distance_init = eeprom_distance_read();
+    unsigned char isSecond_init = (unsigned char)Memory_Read(memoryAddressInitial + eepromAddress);
+    GIE = 0;
+    eeprom_distance = eeprom_distance_init;
+    distance_kilometers = eeprom_distance_init;
+    isSecond = isSecond_init;
+    GIE = 1;
 
     // Initialize battery EMA from first ADC read using integer math (matches batteryDisplay scale).
+    // AUDIT FIX: split into two stages so every intermediate stays inside 32-bit signed long
+    // (raw * batteryMultiplier * 5855 = up to 1.328e10, exceeds long max).
+    // AUDIT FIX: emaBatteryRaw and emaBattery are also touched by the ISR's batteryDisplay (case 20).
+    // Disable interrupts during the seed so the ADC_Read_avg_fp read-modify-write on emaBatteryRaw
+    // and the 16-bit store to emaBattery cannot race with an ISR update.
+    GIE = 0;
     long int initBatt = ADC_Read_avg_fp(9, &emaBatteryRaw, EMA_ALPHA_FP);
-    emaBattery = (int)(((long int)initBatt * batteryMultiplier * 5855L) / 10000000L);
+    long int initStage1 = (initBatt * 5855L) / 10000L;
+    emaBattery = (int)((initStage1 * batteryMultiplier) / 1000L);
+    GIE = 1;
 
     while(1)
     {
@@ -1039,11 +1062,16 @@ void main()
             km_snap     = distance_kilometers;
             eeprom_snap = eeprom_distance;
             GIE = 1;
-            eeprom_distance_write(km_snap, eeprom_snap);
-            // Update last-saved snapshot atomically too.
-            GIE = 0;
-            eeprom_distance = km_snap;
-            GIE = 1;
+            // AUDIT FIX: only advance the "last saved" tracker when the write actually succeeded —
+            // otherwise a stuck-EEPROM failure would silently lose the rollover instead of being
+            // retried on the next ISR-driven flag set. eeprom_distance_write already returns 1 on
+            // success / 0 on any per-byte timeout failure.
+            if (eeprom_distance_write(km_snap, eeprom_snap))
+            {
+                GIE = 0;
+                eeprom_distance = km_snap;
+                GIE = 1;
+            }
         }
         if (pendingStandstillWrite)
         {
